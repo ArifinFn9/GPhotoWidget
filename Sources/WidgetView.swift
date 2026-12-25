@@ -1,0 +1,294 @@
+import AppKit
+import SwiftUI
+
+struct WidgetView: View {
+    @ObservedObject var state: AppState
+    @State private var isHovered = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let radius = CGFloat(state.settings.cornerRadius)
+            ZStack {
+                if let image = state.currentImage, let photo = state.currentPhoto {
+                    photoContent(image: image, photo: photo, size: geo.size)
+                        .id(photo.id)
+                        .transition(.opacity)
+                } else if state.isSyncing || state.isLoadingImage {
+                    loadingStateView
+                } else {
+                    emptyStateView
+                }
+
+                // Hover HUD overlay (subtle macOS widget controls)
+                if isHovered && state.currentPhoto != nil {
+                    hoverControlsOverlay
+                        .transition(.opacity.animation(.easeInOut(duration: 0.18)))
+                } else if state.settings.showAlbumLabel, let photo = state.currentPhoto, state.currentImage != nil {
+                    passiveAlbumBadge(photo: photo)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.32),
+                                Color.white.opacity(0.08)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .animation(.easeInOut(duration: 0.65), value: state.currentPhoto?.id)
+            .onHover { hovering in
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isHovered = hovering
+                }
+            }
+            .onChange(of: geo.size) { _, newSize in
+                state.updateWidgetPixelSize(
+                    width: newSize.width,
+                    height: newSize.height,
+                    backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
+                )
+            }
+            .onAppear {
+                state.updateWidgetPixelSize(
+                    width: geo.size.width,
+                    height: geo.size.height,
+                    backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
+                )
+            }
+            .contextMenu {
+                Button("Next Photo") { state.nextPhoto() }
+                Button("Previous Photo") { state.previousPhoto() }
+                Button(state.settings.isPaused ? "Resume Slideshow" : "Pause Slideshow") {
+                    state.togglePause()
+                }
+                Divider()
+                Toggle("Shuffle", isOn: Binding(
+                    get: { state.settings.isShuffled },
+                    set: { state.settings.isShuffled = $0 }
+                ))
+                Toggle("Skip Videos (Photos Only)", isOn: Binding(
+                    get: { state.settings.skipVideos },
+                    set: { state.settings.skipVideos = $0 }
+                ))
+                Toggle("Lock Position", isOn: Binding(
+                    get: { state.settings.isPositionLocked },
+                    set: { state.settings.isPositionLocked = $0 }
+                ))
+                Button("Refresh Albums Now") {
+                    Task { await state.refreshAllAlbums() }
+                }
+                Divider()
+                Button("Settings & Albums...") {
+                    state.onOpenSettings?()
+                }
+            }
+        }
+        .padding(8) // Leaves room for window shadow without clipping
+    }
+
+    @ViewBuilder
+    private func photoContent(image: NSImage, photo: PhotoItem, size: CGSize) -> some View {
+        switch state.settings.displayMode {
+        case .fill:
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: size.width, height: size.height)
+                .clipped()
+        case .fit:
+            ZStack {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size.width, height: size.height)
+                    .blur(radius: 22)
+                    .scaleEffect(1.12)
+                    .overlay(Color.black.opacity(0.28))
+                    .clipped()
+
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: size.width, height: size.height)
+            }
+        }
+    }
+
+    private func passiveAlbumBadge(photo: PhotoItem) -> some View {
+        VStack {
+            Spacer()
+            HStack {
+                Text(photo.albumName)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .shadow(color: .black.opacity(0.55), radius: 3, x: 0, y: 1)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 12)
+            .padding(.top, 26)
+            .background(
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.45)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var hoverControlsOverlay: some View {
+        VStack {
+            HStack {
+                if state.isSyncing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                        .padding(6)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+                Spacer()
+                Button {
+                    state.onOpenSettings?()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(Color.black.opacity(0.45), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Settings & Albums")
+            }
+            .padding(10)
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                if let photo = state.currentPhoto {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(photo.albumName)
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text("\(state.currentIndex + 1) / \(state.totalPhotos)")
+                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+
+                Spacer()
+
+                HStack(spacing: 4) {
+                    controlButton(systemName: "chevron.left", help: "Previous") {
+                        state.previousPhoto()
+                    }
+                    controlButton(
+                        systemName: state.settings.isPaused ? "play.fill" : "pause.fill",
+                        help: state.settings.isPaused ? "Resume" : "Pause"
+                    ) {
+                        state.togglePause()
+                    }
+                    controlButton(systemName: "chevron.right", help: "Next") {
+                        state.nextPhoto()
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                LinearGradient(
+                    colors: [Color.clear, Color.black.opacity(0.65)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+    }
+
+    private func controlButton(systemName: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 26, height: 26)
+                .background(Color.white.opacity(0.18), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private var loadingStateView: some View {
+        ZStack {
+            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.regular)
+                Text("Loading album photos...")
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var emptyStateView: some View {
+        ZStack {
+            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
+            VStack(spacing: 10) {
+                Image(systemName: "photo.stack.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.secondary)
+
+                Text(state.settings.albums.isEmpty ? "No Albums Yet" : "No Active Photos")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+
+                Text("Paste one or more Google Photos shared album links to start your slideshow.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 18)
+
+                Button {
+                    state.onOpenSettings?()
+                } label: {
+                    Label("Add Album Link", systemImage: "plus.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+            .padding(16)
+        }
+    }
+}
+
+struct VisualEffectBlur: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    let blendingMode: NSVisualEffectView.BlendingMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}

@@ -1,0 +1,159 @@
+import Foundation
+
+enum DisplayMode: String, Codable, CaseIterable, Identifiable {
+    case fill = "fill"
+    case fit = "fit"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .fill: return "Fill Frame (Widget Style)"
+        case .fit: return "Original Aspect Ratio (Blur BG)"
+        }
+    }
+}
+
+enum WindowPlacement: String, Codable, CaseIterable, Identifiable {
+    case desktop = "desktop"
+    case floating = "floating"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .desktop: return "Pinned to Desktop (Widget)"
+        case .floating: return "Always on Top (Floating)"
+        }
+    }
+}
+
+struct AlbumItem: Identifiable, Codable, Equatable {
+    let id: UUID
+    var url: String
+    var name: String
+    var isEnabled: Bool
+    var photoCount: Int
+    var videoCount: Int
+    var lastSynced: Date?
+    var lastError: String?
+
+    init(
+        id: UUID = UUID(),
+        url: String,
+        name: String = "",
+        isEnabled: Bool = true,
+        photoCount: Int = 0,
+        videoCount: Int = 0,
+        lastSynced: Date? = nil,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.name = name
+        self.isEnabled = isEnabled
+        self.photoCount = photoCount
+        self.videoCount = videoCount
+        self.lastSynced = lastSynced
+        self.lastError = lastError
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        photoCount = try c.decodeIfPresent(Int.self, forKey: .photoCount) ?? 0
+        videoCount = try c.decodeIfPresent(Int.self, forKey: .videoCount) ?? 0
+        lastSynced = try c.decodeIfPresent(Date.self, forKey: .lastSynced)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+
+    var displayName: String {
+        if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
+        }
+        return url
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+    }
+}
+
+struct PhotoItem: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let baseURL: String
+    let albumId: UUID
+    let albumName: String
+    let width: Int
+    let height: Int
+    let isVideo: Bool
+
+    /// Returns a Google Photos URL sized cleanly for the widget so we never download huge raw files.
+    func sizedURL(maxDimension: Int) -> URL? {
+        let clamped = max(400, min(maxDimension, 2400))
+        let cleanBase = Self.stripSizeSuffix(from: baseURL)
+        return URL(string: "\(cleanBase)=w\(clamped)-h\(clamped)")
+    }
+
+    static func stripSizeSuffix(from url: String) -> String {
+        if let eqRange = url.range(of: "=", options: .backwards) {
+            let suffix = url[eqRange.lowerBound...]
+            if !suffix.contains("/") {
+                return String(url[..<eqRange.lowerBound])
+            }
+        }
+        return url
+    }
+}
+
+struct AppSettings: Codable, Equatable {
+    var albums: [AlbumItem] = []
+    var intervalSeconds: Double = 15
+    var isShuffled: Bool = true
+    var skipVideos: Bool = true
+    var autoPauseWhenHidden: Bool = true
+    var displayMode: DisplayMode = .fill
+    var windowPlacement: WindowPlacement = .desktop
+    var showAlbumLabel: Bool = true
+    var isPositionLocked: Bool = false
+    var autoSyncMinutes: Int = 15 // 0 = manual
+    var cornerRadius: Double = 24
+    var isPaused: Bool = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        albums = try c.decodeIfPresent([AlbumItem].self, forKey: .albums) ?? []
+        intervalSeconds = try c.decodeIfPresent(Double.self, forKey: .intervalSeconds) ?? 15
+        isShuffled = try c.decodeIfPresent(Bool.self, forKey: .isShuffled) ?? true
+        skipVideos = try c.decodeIfPresent(Bool.self, forKey: .skipVideos) ?? true
+        autoPauseWhenHidden = try c.decodeIfPresent(Bool.self, forKey: .autoPauseWhenHidden) ?? true
+        displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? .fill
+        windowPlacement = try c.decodeIfPresent(WindowPlacement.self, forKey: .windowPlacement) ?? .desktop
+        showAlbumLabel = try c.decodeIfPresent(Bool.self, forKey: .showAlbumLabel) ?? true
+        isPositionLocked = try c.decodeIfPresent(Bool.self, forKey: .isPositionLocked) ?? false
+        autoSyncMinutes = try c.decodeIfPresent(Int.self, forKey: .autoSyncMinutes) ?? 15
+        cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 24
+        isPaused = try c.decodeIfPresent(Bool.self, forKey: .isPaused) ?? false
+    }
+}
+
+enum SettingsStore {
+    private static let key = "GPhotoWidget.AppSettings.v1"
+
+    static func load() -> AppSettings {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            return AppSettings()
+        }
+        return decoded
+    }
+
+    static func save(_ settings: AppSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}

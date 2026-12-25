@@ -1,0 +1,438 @@
+import AppKit
+import Foundation
+import WebKit
+
+struct AlbumFetchResult: Sendable {
+    let albumTitle: String?
+    let photos: [FetchedPhoto]
+}
+
+struct FetchedPhoto: Sendable, Hashable {
+    let baseURL: String
+    let width: Int
+    let height: Int
+    let isVideo: Bool
+}
+
+enum FetchError: LocalizedError {
+    case invalidURL
+    case networkError(String)
+    case noPhotosFound
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid link. Please use a Google Photos shared album link (photos.app.goo.gl or photos.google.com/share)."
+        case .networkError(let msg):
+            return "Connection failed: \(msg)"
+        case .noPhotosFound:
+            return "No photos found. Make sure link sharing is enabled for this album and your internet connection is stable."
+        }
+    }
+}
+
+final class GooglePhotosFetcher: Sendable {
+    static let shared = GooglePhotosFetcher()
+
+    private let session: URLSession
+
+    private init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = true
+        config.httpCookieAcceptPolicy = .always
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        config.httpAdditionalHeaders = [
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9,id;q=0.8"
+        ]
+        self.session = URLSession(configuration: config)
+    }
+
+    func fetchAlbum(urlString: String) async throws -> AlbumFetchResult {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http") else {
+            throw FetchError.invalidURL
+        }
+
+        // Try up to 2 attempts to survive transient Google redirects / rate-limit hiccups
+        var lastError: Error = FetchError.noPhotosFound
+        for attempt in 1...2 {
+            do {
+                let result = try await fetchAlbumOnce(url: url)
+                if !result.photos.isEmpty {
+                    return result
+                }
+                lastError = FetchError.noPhotosFound
+            } catch {
+                lastError = error
+                // Do not retry if completely offline or invalid URL
+                if case FetchError.invalidURL = error { throw error }
+            }
+            if attempt < 2 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+        throw lastError
+    }
+
+    private func fetchAlbumOnce(url: URL) async throws -> AlbumFetchResult {
+        // Primary fast path: direct HTTP GET + SSR payload parsing (AF_initDataCallback)
+        do {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, response) = try await session.data(for: req)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 && http.statusCode != 429 {
+                throw FetchError.networkError("HTTP \(http.statusCode)")
+            }
+            if let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
+                let parsed = Self.parseHTML(html)
+                if !parsed.photos.isEmpty {
+                    return parsed
+                }
+            }
+        } catch let err as FetchError {
+            throw err
+        } catch {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain &&
+                (nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorCannotFindHost) {
+                throw FetchError.networkError(error.localizedDescription)
+            }
+        }
+
+        // Secondary robust fallback: hidden WKWebView with redirect-aware polling
+        let webResult = try await WebViewFallbackFetcher.fetch(url: url)
+        if webResult.photos.isEmpty {
+            throw FetchError.noPhotosFound
+        }
+        return webResult
+    }
+
+    static func parseHTML(_ html: String) -> AlbumFetchResult {
+        let title = extractTitle(from: html)
+        var seen = Set<String>()
+        var photos: [FetchedPhoto] = []
+
+        // Pattern 1: Structured AF_initDataCallback entries:
+        // ["https://lh3.googleusercontent.com/pw/...", 4032, 3024] (supports /pw/ and /lr/)
+        let tuplePattern = #"\[\s*"(https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[^"]+)"\s*,\s*(\d+)\s*,\s*(\d+)"#
+        if let regex = try? NSRegularExpression(pattern: tuplePattern, options: []) {
+            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            let matches = regex.matches(in: html, options: [], range: nsRange)
+
+            for (idx, match) in matches.enumerated() {
+                guard match.numberOfRanges >= 4,
+                      let fullRange = Range(match.range, in: html),
+                      let urlRange = Range(match.range(at: 1), in: html),
+                      let wRange = Range(match.range(at: 2), in: html),
+                      let hRange = Range(match.range(at: 3), in: html) else {
+                    continue
+                }
+                let rawURL = unescapeGoogleString(String(html[urlRange]))
+                let cleanURL = PhotoItem.stripSizeSuffix(from: rawURL)
+                let width = Int(html[wRange]) ?? 0
+                let height = Int(html[hRange]) ?? 0
+
+                guard width >= 100, height >= 100 else { continue }
+
+                let nextStart: String.Index = {
+                    if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: html) {
+                        return nextRange.lowerBound
+                    }
+                    return html.endIndex
+                }()
+                let cappedEnd = html.index(fullRange.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
+                let itemTail = html[fullRange.upperBound..<cappedEnd]
+                let isVideo = isVideoMetadata(itemTail)
+
+                if seen.insert(cleanURL).inserted {
+                    photos.append(FetchedPhoto(baseURL: cleanURL, width: width, height: height, isVideo: isVideo))
+                } else if isVideo, let existingIdx = photos.firstIndex(where: { $0.baseURL == cleanURL }), !photos[existingIdx].isVideo {
+                    let existing = photos[existingIdx]
+                    photos[existingIdx] = FetchedPhoto(baseURL: existing.baseURL, width: existing.width, height: existing.height, isVideo: true)
+                }
+            }
+        }
+
+        // Pattern 2: Fallback scan (also supports escaped slashes https:\/\/...)
+        if photos.isEmpty {
+            let loosePattern = #"https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[A-Za-z0-9_\-]+"#
+            if let regex = try? NSRegularExpression(pattern: loosePattern, options: []) {
+                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+                let matches = regex.matches(in: html, options: [], range: nsRange)
+                for (idx, match) in matches.enumerated() {
+                    guard let range = Range(match.range, in: html) else { continue }
+                    let cleanURL = unescapeGoogleString(String(html[range]))
+                    let nextStart: String.Index = {
+                        if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
+                            return nr.lowerBound
+                        }
+                        return html.endIndex
+                    }()
+                    let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
+                    let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
+
+                    if seen.insert(cleanURL).inserted {
+                        photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
+                    }
+                }
+            }
+        }
+
+        return AlbumFetchResult(albumTitle: title, photos: photos)
+    }
+
+    private static func isVideoMetadata(_ slice: Substring) -> Bool {
+        if slice.contains("\"76647426\"") || slice.contains("'76647426'") || slice.contains("76647426:") {
+            return true
+        }
+        if slice.contains("video-downloads.googleusercontent.com") {
+            return true
+        }
+        if slice.contains("\"video/") {
+            return true
+        }
+        return false
+    }
+
+    static func cleanAlbumTitle(_ input: String) -> String? {
+        var raw = decodeHTMLEntities(input)
+        raw = raw.replacingOccurrences(of: " - Google Photos", with: "")
+        raw = raw.replacingOccurrences(of: " - Google Foto", with: "")
+        if let dotRange = raw.range(of: " · ") {
+            raw = String(raw[..<dotRange.lowerBound])
+        }
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleaned.isEmpty && cleaned.lowercased() != "google photos" && cleaned.lowercased() != "google foto" {
+            return cleaned
+        }
+        return nil
+    }
+
+    private static func extractTitle(from html: String) -> String? {
+        let patterns = [
+            #"<meta\s+property="og:title"\s+content="([^"]+)""#,
+            #"<meta\s+content="([^"]+)"\s+property="og:title""#,
+            #"<title>([^<]+)</title>"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: html, options: [], range: NSRange(html.startIndex..<html.endIndex, in: html)),
+               match.numberOfRanges >= 2,
+               let range = Range(match.range(at: 1), in: html),
+               let cleaned = cleanAlbumTitle(String(html[range])) {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    private static func unescapeGoogleString(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u003d", with: "=")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+    }
+
+    private static func decodeHTMLEntities(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&middot;", with: "·")
+    }
+}
+
+/// Hidden WKWebView fallback with redirect-aware polling (waits cleanly for SPA hydration instead of failing early).
+@MainActor
+private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<AlbumFetchResult, Error>?
+    private var pollTask: Task<Void, Never>?
+
+    static func fetch(url: URL) async throws -> AlbumFetchResult {
+        let loader = WebViewFallbackFetcher()
+        return try await loader.run(url: url)
+    }
+
+    private func run(url: URL) async throws -> AlbumFetchResult {
+        try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
+            wv.navigationDelegate = self
+            self.webView = wv
+            wv.load(URLRequest(url: url))
+
+            self.pollTask = Task { [weak self] in
+                await self?.pollUntilLoaded()
+            }
+        }
+    }
+
+    private func pollUntilLoaded() async {
+        // Poll up to 18 seconds (22 iterations x 0.8s) so slow redirects & SPA hydration never fail prematurely
+        for attempt in 0..<22 {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let wv = self.webView else { return }
+
+            // Wait while short-link redirect is still in flight
+            let currentHost = wv.url?.host?.lowercased() ?? ""
+            if currentHost.isEmpty || currentHost.contains("goo.gl") {
+                continue
+            }
+
+            let js = """
+            (() => {
+                const title = document.querySelector('meta[property="og:title"]')?.content || document.title || '';
+                const html = document.documentElement.innerHTML || '';
+                const domItems = new Map();
+                document.querySelectorAll('a, div').forEach(el => {
+                    const label = (el.getAttribute('aria-label') || '').toLowerCase();
+                    const img = el.querySelector('img[src*="lh3.googleusercontent.com/"]');
+                    if (img && (img.src.includes('/pw/') || img.src.includes('/lr/'))) {
+                        const base = img.src.split('=')[0];
+                        const isVideo = label.includes('video') || /\\b\\d+:\\d{2}\\b/.test(el.innerText || '');
+                        domItems.set(base, Boolean(domItems.get(base) || isVideo));
+                    }
+                });
+                document.querySelectorAll('img[src*="lh3.googleusercontent.com/"]').forEach(img => {
+                    if (img.src.includes('/pw/') || img.src.includes('/lr/')) {
+                        const base = img.src.split('=')[0];
+                        if (!domItems.has(base)) domItems.set(base, false);
+                    }
+                });
+                return {
+                    title,
+                    html,
+                    items: Array.from(domItems.entries()).map(([url, isVideo]) => ({ url, isVideo }))
+                };
+            })()
+            """
+
+            guard let raw = try? await wv.evaluateJavaScript(js),
+                  let dict = raw as? [String: Any] else {
+                continue
+            }
+
+            let html = dict["html"] as? String ?? ""
+            let domEntries = dict["items"] as? [[String: Any]] ?? []
+            let rawTitle = (dict["title"] as? String).flatMap { GooglePhotosFetcher.cleanAlbumTitle($0) }
+
+            // First parse the full HTML payload (gets ALL photos in the album, not just viewport)
+            let parsedFromHTML = GooglePhotosFetcher.parseHTML(html)
+
+            var domVideoSet = Set<String>()
+            var domPhotos: [FetchedPhoto] = []
+            for entry in domEntries {
+                guard let url = entry["url"] as? String else { continue }
+                let isVideo = entry["isVideo"] as? Bool ?? false
+                if isVideo { domVideoSet.insert(url) }
+                domPhotos.append(FetchedPhoto(baseURL: url, width: 1200, height: 1200, isVideo: isVideo))
+            }
+
+            if !parsedFromHTML.photos.isEmpty {
+                // Merge DOM video hints with HTML metadata so video detection is maximally accurate
+                let merged = parsedFromHTML.photos.map { p in
+                    FetchedPhoto(
+                        baseURL: p.baseURL,
+                        width: p.width,
+                        height: p.height,
+                        isVideo: p.isVideo || domVideoSet.contains(p.baseURL)
+                    )
+                }
+                let finalTitle = parsedFromHTML.albumTitle ?? rawTitle
+                self.finish(with: AlbumFetchResult(albumTitle: finalTitle, photos: merged))
+                return
+            }
+
+            if !domPhotos.isEmpty && attempt >= 2 {
+                self.finish(with: AlbumFetchResult(albumTitle: rawTitle, photos: domPhotos))
+                return
+            }
+        }
+
+        self.finishWithError(FetchError.noPhotosFound)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        // Ignore cancelled navigations caused by normal redirects (NSURLErrorCancelled = -999)
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+        // Only abort immediately on true offline/DNS failures
+        if nsErr.domain == NSURLErrorDomain &&
+            (nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorCannotFindHost) {
+            finishWithError(FetchError.networkError(error.localizedDescription))
+        }
+    }
+
+    private func finish(with result: AlbumFetchResult) {
+        pollTask?.cancel()
+        pollTask = nil
+        webView?.stopLoading()
+        webView = nil
+        continuation?.resume(returning: result)
+        continuation = nil
+    }
+
+    private func finishWithError(_ error: Error) {
+        pollTask?.cancel()
+        pollTask = nil
+        webView?.stopLoading()
+        webView = nil
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
+}
+
+/// Pure in-memory image cache kept intentionally lean (max 6 images / ~16 MB RAM, zero disk cache).
+@MainActor
+final class MemoryImageLoader {
+    static let shared = MemoryImageLoader()
+
+    private let cache = NSCache<NSString, NSImage>()
+    private let session: URLSession
+
+    private init() {
+        cache.countLimit = 6
+        cache.totalCostLimit = 16 * 1024 * 1024 // ~16 MB max RAM for image cache
+        let config = URLSessionConfiguration.ephemeral // Zero disk cache
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        self.session = URLSession(configuration: config)
+    }
+
+    func loadImage(for photo: PhotoItem, maxDimension: Int) async -> NSImage? {
+        let bucket = ((maxDimension + 299) / 300) * 300
+        let cacheKey = "\(photo.id)@\(bucket)"
+        if let existing = cache.object(forKey: cacheKey as NSString) {
+            return existing
+        }
+        guard let url = photo.sizedURL(maxDimension: bucket) else { return nil }
+        do {
+            let (data, response) = try await session.data(from: url)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                return nil
+            }
+            if let image = NSImage(data: data) {
+                cache.setObject(image, forKey: cacheKey as NSString, cost: data.count)
+                return image
+            }
+        } catch {
+            return nil
+        }
+        return nil
+    }
+}
