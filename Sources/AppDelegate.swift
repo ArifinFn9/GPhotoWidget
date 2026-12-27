@@ -95,8 +95,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.contentView = NSHostingView(rootView: WidgetView(state: state))
 
         self.widgetWindow = window
+        syncWidgetBackingScale()
         applyWidgetWindowBehavior()
         window.orderFront(nil)
+    }
+
+    private func syncWidgetBackingScale() {
+        guard let window = widgetWindow else { return }
+        let scale = window.backingScaleFactor
+        let contentSize = window.contentView?.bounds.size ?? window.frame.size
+        let innerW = max(120, contentSize.width - 16)
+        let innerH = max(120, contentSize.height - 16)
+        state.updateWidgetPixelSize(width: innerW, height: innerH, backingScale: scale)
     }
 
     private func applyWidgetWindowBehavior() {
@@ -163,6 +173,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func windowDidResize(_ notification: Notification) {
         guard let win = notification.object as? NSWindow, win == widgetWindow else { return }
         saveFrame(win.frame)
+        syncWidgetBackingScale()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win == widgetWindow else { return }
+        syncWidgetBackingScale()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win == widgetWindow else { return }
+        syncWidgetBackingScale()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow, win == settingsWindow else { return }
+        // Release the Settings SwiftUI view tree & backing buffers when closed (~10-20 MB RAM saved)
+        win.contentView = nil
+        win.delegate = nil
+        settingsWindow = nil
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
@@ -240,6 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func scheduleVisibilityRecheck() {
+        guard state.settings.autoPauseWhenHidden else { return }
         visibilityCheckTask?.cancel()
         visibilityCheckTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 200_000_000)
@@ -250,6 +280,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func recheckVisibility() {
         visibilityCheckTask?.cancel()
+        guard state.settings.autoPauseWhenHidden else {
+            if state.isAutoPausedByVisibility {
+                state.updateVisibilityState(isVisibleOnScreen: true)
+            }
+            return
+        }
         state.updateVisibilityState(isVisibleOnScreen: isWidgetActuallyVisible())
     }
 
@@ -468,6 +504,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             defer: false
         )
         window.title = "GPhotoWidget — Settings & Albums"
+        window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
         window.contentView = NSHostingView(rootView: SettingsView(state: state))

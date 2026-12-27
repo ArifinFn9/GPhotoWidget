@@ -53,14 +53,14 @@ struct WidgetView: View {
                 state.updateWidgetPixelSize(
                     width: newSize.width,
                     height: newSize.height,
-                    backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
+                    backingScale: state.currentBackingScale
                 )
             }
             .onAppear {
                 state.updateWidgetPixelSize(
                     width: geo.size.width,
                     height: geo.size.height,
-                    backingScale: NSScreen.main?.backingScaleFactor ?? 2.0
+                    backingScale: state.currentBackingScale
                 )
             }
             .contextMenu {
@@ -113,6 +113,7 @@ struct WidgetView: View {
                     .scaleEffect(1.12)
                     .overlay(Color.black.opacity(0.28))
                     .clipped()
+                    .drawingGroup()
 
                 Image(nsImage: image)
                     .resizable()

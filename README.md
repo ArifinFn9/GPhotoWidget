@@ -14,7 +14,7 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 - **Skip Videos (Photos Only):** Automatically detects videos inside shared albums so they can be skipped for a photo-only slideshow.
 - **Native macOS Desktop Widget Feel:** Borderless rounded frame pinned to the desktop layer (behind normal app windows), smooth crossfade transitions, free drag & resize (plus quick presets), and **Fill Frame** or **Original Aspect Ratio (Blur BG)** modes.
 - **Resume Playback & Diff-Sync:** Remembers your exact photo position and shuffled queue across restarts (in a ~30 KB JSON state file with SSD-friendly debounced saves) and splices newly added photos into the remaining unseen queue without resetting progress.
-- **Pure RAM Streaming (0 MB Photo Storage):** Requests photos matched to your widget's exact aspect ratio (saving ~30–40% data), decodes off the main thread into a lean in-memory cache (~24 MB decoded RAM cap), and starts up in <1 second.
+- **Pure RAM Streaming (0 MB Photo Storage):** Requests photos matched to your widget's exact screen scale & aspect ratio (native `1×` or Retina `2×`), decodes off the main thread into a lean 3-photo in-memory cache (~10 MB decoded RAM cap), releases Settings views when closed, and starts up in <1 second.
 - **Smart Auto-Pause & Wi-Fi Aware:** Suspends timers and preloading completely when hidden, fullscreen, asleep, or in **Low Power Mode** (0 idle CPU wakeups & 0 KB traffic), and waits silently for Wi-Fi after boot/wake via `NWPathMonitor`.
 - **Auto-Sync & Launch at Login:** Periodically checks shared albums for new photos added from your phone (every 5 min – 1 hour, or manual) and supports launching automatically at login.
 
@@ -25,7 +25,7 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 
 ## Download
 
-Download `GPhotoWidget-v1.2.0-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
+Download `GPhotoWidget-v1.2.1-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
 
 > Because the app is locally ad-hoc signed, right-click `GPhotoWidget.app` → **Open** on first launch (or allow it in *System Settings → Privacy & Security*).
 

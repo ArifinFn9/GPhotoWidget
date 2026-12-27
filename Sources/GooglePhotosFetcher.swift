@@ -57,6 +57,7 @@ final class GooglePhotosFetcher: Sendable {
         config.urlCache = nil
         config.httpShouldSetCookies = true
         config.httpCookieAcceptPolicy = .always
+        config.httpMaximumConnectionsPerHost = 2
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
         config.httpAdditionalHeaders = [
@@ -129,73 +130,75 @@ final class GooglePhotosFetcher: Sendable {
     }
 
     static func parseHTML(_ html: String) -> AlbumFetchResult {
-        let title = extractTitle(from: html)
-        var seen = Set<String>()
-        var photos: [FetchedPhoto] = []
+        autoreleasepool {
+            let title = extractTitle(from: html)
+            var seen = Set<String>()
+            var photos: [FetchedPhoto] = []
 
-        // Pattern 1: Structured AF_initDataCallback entries:
-        // ["https://lh3.googleusercontent.com/pw/...", 4032, 3024] (supports /pw/ and /lr/)
-        if let regex = tupleRegex {
-            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-            let matches = regex.matches(in: html, options: [], range: nsRange)
+            // Pattern 1: Structured AF_initDataCallback entries:
+            // ["https://lh3.googleusercontent.com/pw/...", 4032, 3024] (supports /pw/ and /lr/)
+            if let regex = tupleRegex {
+                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+                let matches = regex.matches(in: html, options: [], range: nsRange)
 
-            for (idx, match) in matches.enumerated() {
-                guard match.numberOfRanges >= 4,
-                      let fullRange = Range(match.range, in: html),
-                      let urlRange = Range(match.range(at: 1), in: html),
-                      let wRange = Range(match.range(at: 2), in: html),
-                      let hRange = Range(match.range(at: 3), in: html) else {
-                    continue
-                }
-                let rawURL = unescapeGoogleString(String(html[urlRange]))
-                let cleanURL = PhotoItem.stripSizeSuffix(from: rawURL)
-                let width = Int(html[wRange]) ?? 0
-                let height = Int(html[hRange]) ?? 0
-
-                guard width >= 100, height >= 100 else { continue }
-
-                let nextStart: String.Index = {
-                    if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: html) {
-                        return nextRange.lowerBound
+                for (idx, match) in matches.enumerated() {
+                    guard match.numberOfRanges >= 4,
+                          let fullRange = Range(match.range, in: html),
+                          let urlRange = Range(match.range(at: 1), in: html),
+                          let wRange = Range(match.range(at: 2), in: html),
+                          let hRange = Range(match.range(at: 3), in: html) else {
+                        continue
                     }
-                    return html.endIndex
-                }()
-                let cappedEnd = html.index(fullRange.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
-                let itemTail = html[fullRange.upperBound..<cappedEnd]
-                let isVideo = isVideoMetadata(itemTail)
+                    let rawURL = unescapeGoogleString(String(html[urlRange]))
+                    let cleanURL = PhotoItem.stripSizeSuffix(from: rawURL)
+                    let width = Int(html[wRange]) ?? 0
+                    let height = Int(html[hRange]) ?? 0
 
-                if seen.insert(cleanURL).inserted {
-                    photos.append(FetchedPhoto(baseURL: cleanURL, width: width, height: height, isVideo: isVideo))
-                } else if isVideo, let existingIdx = photos.firstIndex(where: { $0.baseURL == cleanURL }), !photos[existingIdx].isVideo {
-                    let existing = photos[existingIdx]
-                    photos[existingIdx] = FetchedPhoto(baseURL: existing.baseURL, width: existing.width, height: existing.height, isVideo: true)
+                    guard width >= 100, height >= 100 else { continue }
+
+                    let nextStart: String.Index = {
+                        if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: html) {
+                            return nextRange.lowerBound
+                        }
+                        return html.endIndex
+                    }()
+                    let cappedEnd = html.index(fullRange.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
+                    let itemTail = html[fullRange.upperBound..<cappedEnd]
+                    let isVideo = isVideoMetadata(itemTail)
+
+                    if seen.insert(cleanURL).inserted {
+                        photos.append(FetchedPhoto(baseURL: cleanURL, width: width, height: height, isVideo: isVideo))
+                    } else if isVideo, let existingIdx = photos.firstIndex(where: { $0.baseURL == cleanURL }), !photos[existingIdx].isVideo {
+                        let existing = photos[existingIdx]
+                        photos[existingIdx] = FetchedPhoto(baseURL: existing.baseURL, width: existing.width, height: existing.height, isVideo: true)
+                    }
                 }
             }
-        }
 
-        // Pattern 2: Fallback scan (also supports escaped slashes https:\/\/...)
-        if photos.isEmpty, let regex = looseRegex {
-            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-            let matches = regex.matches(in: html, options: [], range: nsRange)
-            for (idx, match) in matches.enumerated() {
-                guard let range = Range(match.range, in: html) else { continue }
-                let cleanURL = unescapeGoogleString(String(html[range]))
-                let nextStart: String.Index = {
-                    if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
-                        return nr.lowerBound
+            // Pattern 2: Fallback scan (also supports escaped slashes https:\/\/...)
+            if photos.isEmpty, let regex = looseRegex {
+                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+                let matches = regex.matches(in: html, options: [], range: nsRange)
+                for (idx, match) in matches.enumerated() {
+                    guard let range = Range(match.range, in: html) else { continue }
+                    let cleanURL = unescapeGoogleString(String(html[range]))
+                    let nextStart: String.Index = {
+                        if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
+                            return nr.lowerBound
+                        }
+                        return html.endIndex
+                    }()
+                    let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
+                    let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
+
+                    if seen.insert(cleanURL).inserted {
+                        photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
                     }
-                    return html.endIndex
-                }()
-                let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
-                let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
-
-                if seen.insert(cleanURL).inserted {
-                    photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
                 }
             }
-        }
 
-        return AlbumFetchResult(albumTitle: title, photos: photos)
+            return AlbumFetchResult(albumTitle: title, photos: photos)
+        }
     }
 
     private static func isVideoMetadata(_ slice: Substring) -> Bool {
@@ -400,7 +403,7 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
 }
 
 /// Pure in-memory image loader that decodes & downsamples off the main thread
-/// and tracks real decoded RGBA bitmap byte cost (zero disk cache, max ~24 MB decoded RAM).
+/// and tracks real decoded RGBA bitmap byte cost (zero disk cache, max 3 images / ~10 MB decoded RAM).
 @MainActor
 final class MemoryImageLoader {
     static let shared = MemoryImageLoader()
@@ -410,19 +413,25 @@ final class MemoryImageLoader {
     private var inFlight: [String: Task<NSImage?, Never>] = [:]
 
     private init() {
-        cache.countLimit = 6
-        cache.totalCostLimit = 24 * 1024 * 1024 // True decoded RGBA bitmap ceiling (~24 MB)
+        cache.countLimit = 3
+        cache.totalCostLimit = 10 * 1024 * 1024 // True decoded RGBA bitmap ceiling (~10 MB)
         let config = URLSessionConfiguration.ephemeral // Zero disk cache
         config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 2
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 15
         self.session = URLSession(configuration: config)
     }
 
+    /// Frees preloaded bitmap cache entries when widget enters auto-pause (the currently displayed image stays retained in AppState).
+    func trimForBackground() {
+        cache.removeAllObjects()
+    }
+
     func loadImage(for photo: PhotoItem, targetPixelSize: CGSize, cropToFill: Bool) async -> NSImage? {
-        // Quantize width & height into 120px buckets to avoid cache churn on minor resizes
-        let bw = max(360, min(((Int(targetPixelSize.width) + 119) / 120) * 120, 1920))
-        let bh = max(360, min(((Int(targetPixelSize.height) + 119) / 120) * 120, 1920))
+        // Quantize width & height into 60px buckets to stay crisp on 1x & 2x displays without cache churn
+        let bw = max(240, min(((Int(targetPixelSize.width) + 59) / 60) * 60, 1920))
+        let bh = max(240, min(((Int(targetPixelSize.height) + 59) / 60) * 60, 1920))
         let modeTag = cropToFill ? "c" : "f"
         let cacheKey = "\(photo.id)@\(bw)x\(bh)\(modeTag)"
 

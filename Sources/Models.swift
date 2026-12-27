@@ -92,8 +92,8 @@ struct PhotoItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     /// Returns a Google Photos URL sized cleanly to match the widget's exact pixel aspect ratio,
     /// saving ~30-40% bandwidth on portrait/wide widgets while keeping Retina sharpness.
     func sizedURL(pixelWidth: Int, pixelHeight: Int, cropToFill: Bool) -> URL? {
-        let w = max(360, min(pixelWidth, 1920))
-        let h = max(360, min(pixelHeight, 1920))
+        let w = max(240, min(pixelWidth, 1920))
+        let h = max(240, min(pixelHeight, 1920))
         let cleanBase = Self.stripSizeSuffix(from: baseURL)
         if cropToFill {
             return URL(string: "\(cleanBase)=w\(w)-h\(h)-c")

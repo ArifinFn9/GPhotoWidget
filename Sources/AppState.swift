@@ -13,7 +13,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    @Published private(set) var photosByAlbum: [UUID: [PhotoItem]] = [:]
+    private(set) var photosByAlbum: [UUID: [PhotoItem]] = [:]
     @Published private(set) var playlist: [PhotoItem] = []
     @Published private(set) var currentIndex: Int = 0
     @Published private(set) var currentImage: NSImage?
@@ -35,7 +35,8 @@ final class AppState: ObservableObject {
     private var playbackSaveTimer: Timer?
     private var imageLoadTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
-    private var widgetPixelSize = CGSize(width: 720, height: 720)
+    private var widgetPixelSize = CGSize(width: 480, height: 480)
+    private(set) var currentBackingScale: CGFloat = 1.0
     private var lastPhotoChangeDate: Date = Date()
     private var lastAutoSyncDate: Date = Date()
     private var consecutiveLoadFailures: Int = 0
@@ -98,12 +99,13 @@ final class AppState: ObservableObject {
     }
 
     func updateWidgetPixelSize(width: CGFloat, height: CGFloat, backingScale: CGFloat) {
-        let scale = max(backingScale, 2.0)
-        let pw = max(360, min(width * scale, 1920))
-        let ph = max(360, min(height * scale, 1920))
+        let scale = max(backingScale, 1.0)
+        currentBackingScale = scale
+        let pw = max(240, min(width * scale, 1920))
+        let ph = max(240, min(height * scale, 1920))
         let newSize = CGSize(width: pw, height: ph)
-        let changedSignificantly = abs(newSize.width - widgetPixelSize.width) > 120 ||
-            abs(newSize.height - widgetPixelSize.height) > 120
+        let changedSignificantly = abs(newSize.width - widgetPixelSize.width) > 60 ||
+            abs(newSize.height - widgetPixelSize.height) > 60
         widgetPixelSize = newSize
         if changedSignificantly && currentPhoto != nil && !isEffectivelyAutoPaused {
             loadCurrentImage()
@@ -531,11 +533,12 @@ final class AppState: ObservableObject {
         let nowPaused = isEffectivelyAutoPaused
 
         if nowPaused {
-            // Suspend timer & cancel any pending network preloads -> 0 CPU wakeups & 0 KB traffic
+            // Suspend timer, cancel preloads, and trim preloaded RAM cache -> 0 CPU wakeups & leaner idle RAM
             slideshowTimer?.invalidate()
             slideshowTimer = nil
             preloadTask?.cancel()
             preloadTask = nil
+            MemoryImageLoader.shared.trimForBackground()
             flushPlaybackStateNow()
             return
         }
