@@ -232,6 +232,12 @@ struct SettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle("Pause in Low Power Mode", isOn: $state.settings.pauseInLowPowerMode)
+                    Text("Automatically pauses slideshow and network streaming while macOS Low Power Mode is active.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {

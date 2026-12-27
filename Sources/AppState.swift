@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Darwin
 import Foundation
+import Network
 
 @MainActor
 final class AppState: ObservableObject {
@@ -19,6 +20,8 @@ final class AppState: ObservableObject {
     @Published private(set) var isSyncing: Bool = false
     @Published private(set) var isLoadingImage: Bool = false
     @Published private(set) var isAutoPausedByVisibility: Bool = false
+    @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published private(set) var isOnline: Bool = true
     @Published var isWidgetVisible: Bool = true
     @Published var launchAtLogin: Bool = false
 
@@ -29,30 +32,48 @@ final class AppState: ObservableObject {
 
     private var slideshowTimer: Timer?
     private var autoSyncTimer: Timer?
+    private var playbackSaveTimer: Timer?
     private var imageLoadTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
-    private var widgetPixelSize: Int = 900
+    private var widgetPixelSize = CGSize(width: 720, height: 720)
     private var lastPhotoChangeDate: Date = Date()
     private var lastAutoSyncDate: Date = Date()
     private var consecutiveLoadFailures: Int = 0
+    private var pendingRefreshWhenOnline: Bool = false
+    private var playbackStateDirty: Bool = false
+    private var restoredPlaybackState: PlaybackState?
+
+    private let pathMonitor = NWPathMonitor()
+    private let pathQueue = DispatchQueue(label: "com.local.gphotowidget.network")
 
     init() {
         self.settings = SettingsStore.load()
         self.launchAtLogin = LoginItemHelper.isEnabled()
+        self.restoredPlaybackState = PlaybackStateStore.load()
 
-        // Load lightweight URL index immediately so a photo displays in <1s on launch/boot
+        // Load lightweight URL index + saved playback position immediately (<1s startup)
         let cachedIndex = PhotoIndexCache.load()
         if !cachedIndex.isEmpty {
             let validIDs = Set(settings.albums.map(\.id))
             self.photosByAlbum = cachedIndex.filter { validIDs.contains($0.key) }
-            rebuildPlaylist(keepCurrentIfPossible: false)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
         }
 
+        setupNetworkMonitor()
+        setupLowPowerObserver()
         restartSlideshowTimer()
         restartAutoSyncTimer()
 
         if !settings.albums.isEmpty {
-            Task { await refreshAllAlbums() }
+            Task {
+                // Brief grace delay on boot/launch so NWPathMonitor reports initial Wi-Fi state
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                if self.isOnline {
+                    await self.refreshAllAlbums()
+                } else {
+                    self.pendingRefreshWhenOnline = true
+                }
+            }
         }
     }
 
@@ -71,23 +92,22 @@ final class AppState: ObservableObject {
         playlist.count
     }
 
-    var skippedVideosCount: Int {
-        guard settings.skipVideos else { return 0 }
-        var seen = Set<String>()
-        var count = 0
-        for album in settings.albums where album.isEnabled {
-            for item in (photosByAlbum[album.id] ?? []) where item.isVideo {
-                if seen.insert(item.id).inserted {
-                    count += 1
-                }
-            }
-        }
-        return count
+    var isEffectivelyAutoPaused: Bool {
+        (settings.autoPauseWhenHidden && isAutoPausedByVisibility) ||
+        (settings.pauseInLowPowerMode && isLowPowerMode)
     }
 
     func updateWidgetPixelSize(width: CGFloat, height: CGFloat, backingScale: CGFloat) {
-        let maxSide = Int(max(width, height) * max(backingScale, 2.0))
-        widgetPixelSize = max(600, min(maxSide, 2000))
+        let scale = max(backingScale, 2.0)
+        let pw = max(360, min(width * scale, 1920))
+        let ph = max(360, min(height * scale, 1920))
+        let newSize = CGSize(width: pw, height: ph)
+        let changedSignificantly = abs(newSize.width - widgetPixelSize.width) > 120 ||
+            abs(newSize.height - widgetPixelSize.height) > 120
+        widgetPixelSize = newSize
+        if changedSignificantly && currentPhoto != nil && !isEffectivelyAutoPaused {
+            loadCurrentImage()
+        }
     }
 
     /// Returns current app physical memory footprint in MB (matches macOS Activity Monitor).
@@ -101,6 +121,45 @@ final class AppState: ObservableObject {
         }
         guard result == KERN_SUCCESS else { return 0 }
         return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    // MARK: - Network & Low Power Observers
+
+    private func setupNetworkMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let onlineNow = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let wasOffline = !self.isOnline
+                self.isOnline = onlineNow
+                if onlineNow {
+                    self.consecutiveLoadFailures = 0
+                    if self.currentImage == nil && !self.playlist.isEmpty && !self.isEffectivelyAutoPaused {
+                        self.loadCurrentImage()
+                    }
+                    if (wasOffline || self.pendingRefreshWhenOnline) && !self.settings.albums.isEmpty && !self.isSyncing {
+                        self.pendingRefreshWhenOnline = false
+                        await self.refreshAllAlbums()
+                    }
+                }
+            }
+        }
+        pathMonitor.start(queue: pathQueue)
+    }
+
+    private func setupLowPowerObserver() {
+        NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                self.isLowPowerMode = lowPower
+                self.handleAutoPauseStateChange()
+            }
+        }
     }
 
     // MARK: - Album Management
@@ -126,7 +185,7 @@ final class AppState: ObservableObject {
         settings.albums.removeAll { $0.id == id }
         photosByAlbum.removeValue(forKey: id)
         PhotoIndexCache.save(photosByAlbum)
-        rebuildPlaylist(keepCurrentIfPossible: true)
+        syncPlaylistPreservingProgress(forceReshuffle: false)
     }
 
     func toggleAlbum(id: UUID) {
@@ -135,7 +194,7 @@ final class AppState: ObservableObject {
         if settings.albums[idx].isEnabled && (photosByAlbum[id]?.isEmpty ?? true) {
             Task { await refreshAlbum(id: id) }
         } else {
-            rebuildPlaylist(keepCurrentIfPossible: true)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
         }
     }
 
@@ -156,7 +215,7 @@ final class AppState: ObservableObject {
                 )
             }
             PhotoIndexCache.save(photosByAlbum)
-            rebuildPlaylist(keepCurrentIfPossible: true)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
         }
     }
 
@@ -199,7 +258,7 @@ final class AppState: ObservableObject {
                 )
             }
             PhotoIndexCache.save(photosByAlbum)
-            rebuildPlaylist(keepCurrentIfPossible: true)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
         }
         return nil
     }
@@ -207,15 +266,21 @@ final class AppState: ObservableObject {
     func refreshAllAlbums() async {
         let enabledIDs = settings.albums.filter(\.isEnabled).map(\.id)
         guard !enabledIDs.isEmpty else {
-            rebuildPlaylist(keepCurrentIfPossible: false)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
+            return
+        }
+        guard isOnline else {
+            pendingRefreshWhenOnline = true
             return
         }
         isSyncing = true
         defer { isSyncing = false }
 
-        // Fetch albums sequentially with a short polite pause so Google Photos never rate-limits
-        // or drops redirects due to concurrent burst requests.
         for (index, id) in enabledIDs.enumerated() {
+            guard isOnline else {
+                pendingRefreshWhenOnline = true
+                break
+            }
             await refreshAlbum(id: id, manageSyncFlag: false)
             if index + 1 < enabledIDs.count {
                 try? await Task.sleep(nanoseconds: 450_000_000)
@@ -226,6 +291,10 @@ final class AppState: ObservableObject {
 
     func refreshAlbum(id: UUID, manageSyncFlag: Bool = true) async {
         guard let album = settings.albums.first(where: { $0.id == id }) else { return }
+        if !isOnline {
+            pendingRefreshWhenOnline = true
+            return
+        }
         if manageSyncFlag { isSyncing = true }
         defer { if manageSyncFlag { isSyncing = false } }
 
@@ -257,21 +326,30 @@ final class AppState: ObservableObject {
             settings.albums[idx].videoCount = videoCount
             settings.albums[idx].lastSynced = Date()
             settings.albums[idx].lastError = nil
-            rebuildPlaylist(keepCurrentIfPossible: true)
+            syncPlaylistPreservingProgress(forceReshuffle: false)
         } catch {
+            // Avoid scary red errors if network dropped mid-sync
+            if !isOnline {
+                pendingRefreshWhenOnline = true
+                return
+            }
             if let idx = settings.albums.firstIndex(where: { $0.id == id }) {
                 settings.albums[idx].lastError = error.localizedDescription
             }
         }
     }
 
-    // MARK: - Playlist & Slideshow
+    // MARK: - Playlist Diff-Sync & Resume State
 
-    func rebuildPlaylist(keepCurrentIfPossible: Bool) {
-        let previousPhotoID = keepCurrentIfPossible ? currentPhoto?.id : nil
+    /// Updates the active playlist while preserving your exact playback position across restarts
+    /// and background album syncs (inserting new photos into the unseen portion of the queue).
+    func syncPlaylistPreservingProgress(forceReshuffle: Bool) {
+        let activePhotoIDBefore = currentPhoto?.id ?? restoredPlaybackState?.currentPhotoID
+        let savedIndexFallback = playlist.isEmpty ? (restoredPlaybackState?.currentIndex ?? 0) : currentIndex
 
         var seen = Set<String>()
-        var combined: [PhotoItem] = []
+        var sequential: [PhotoItem] = []
+        var byID: [String: PhotoItem] = [:]
 
         for album in settings.albums where album.isEnabled {
             for photo in (photosByAlbum[album.id] ?? []) {
@@ -279,34 +357,97 @@ final class AppState: ObservableObject {
                     continue
                 }
                 if seen.insert(photo.id).inserted {
-                    combined.append(photo)
+                    sequential.append(photo)
+                    byID[photo.id] = photo
                 }
             }
         }
 
-        if settings.isShuffled {
-            combined.shuffle()
-        }
-
-        playlist = combined
-
-        if combined.isEmpty {
+        if sequential.isEmpty {
+            playlist = []
             currentIndex = 0
             currentImage = nil
+            scheduleSavePlaybackState()
             return
         }
 
-        if let prevID = previousPhotoID, let newIdx = combined.firstIndex(where: { $0.id == prevID }) {
+        let updatedList: [PhotoItem]
+
+        if !settings.isShuffled {
+            updatedList = sequential
+        } else if forceReshuffle {
+            var shuffled = sequential
+            shuffled.shuffle()
+            updatedList = shuffled
+        } else {
+            // Pick the existing shuffled order (in-memory playlist or restored saved order)
+            let priorOrderIDs: [String]
+            if !playlist.isEmpty {
+                priorOrderIDs = playlist.map(\.id)
+            } else if let restored = restoredPlaybackState, restored.isShuffled, !restored.playlistOrder.isEmpty {
+                priorOrderIDs = restored.playlistOrder
+            } else {
+                priorOrderIDs = []
+            }
+
+            if priorOrderIDs.isEmpty {
+                var shuffled = sequential
+                shuffled.shuffle()
+                updatedList = shuffled
+            } else {
+                // Diff-sync: retain still-existing photos in their exact shuffled order,
+                // then splice newly added photos randomly into the remaining unseen queue.
+                var kept: [PhotoItem] = []
+                var keptIDs = Set<String>()
+                for id in priorOrderIDs {
+                    if let item = byID[id], keptIDs.insert(id).inserted {
+                        kept.append(item)
+                    }
+                }
+
+                var newlyAdded = sequential.filter { !keptIDs.contains($0.id) }
+                if !newlyAdded.isEmpty {
+                    newlyAdded.shuffle()
+                    let anchorIdx: Int = {
+                        if let activeID = activePhotoIDBefore, let idx = kept.firstIndex(where: { $0.id == activeID }) {
+                            return idx
+                        }
+                        return min(max(0, savedIndexFallback), kept.count)
+                    }()
+                    let insertStart = min(anchorIdx + 1, kept.count)
+                    for newPhoto in newlyAdded {
+                        let pos = Int.random(in: insertStart...kept.count)
+                        kept.insert(newPhoto, at: pos)
+                    }
+                }
+                updatedList = kept
+            }
+        }
+
+        playlist = updatedList
+        restoredPlaybackState = nil // Consumed cleanly
+
+        if !forceReshuffle, let prevID = activePhotoIDBefore, let newIdx = updatedList.firstIndex(where: { $0.id == prevID }) {
             currentIndex = newIdx
             if currentImage == nil {
                 loadCurrentImage()
-            } else {
+            } else if !isEffectivelyAutoPaused {
                 preloadNextImage()
             }
+        } else if !forceReshuffle && savedIndexFallback > 0 {
+            currentIndex = min(savedIndexFallback, updatedList.count - 1)
+            loadCurrentImage()
         } else {
             currentIndex = 0
             loadCurrentImage()
         }
+
+        scheduleSavePlaybackState()
+    }
+
+    func reshuffleNow() {
+        guard settings.isShuffled, playlist.count > 1 else { return }
+        syncPlaylistPreservingProgress(forceReshuffle: true)
     }
 
     func nextPhoto() {
@@ -326,6 +467,7 @@ final class AppState: ObservableObject {
         lastPhotoChangeDate = Date()
         loadCurrentImage()
         restartSlideshowTimer()
+        scheduleSavePlaybackState()
     }
 
     func previousPhoto() {
@@ -338,35 +480,78 @@ final class AppState: ObservableObject {
         lastPhotoChangeDate = Date()
         loadCurrentImage()
         restartSlideshowTimer()
+        scheduleSavePlaybackState()
+    }
+
+    /// SSD-friendly debounced persistence (coalesces writes to at most once every 30s during normal playback).
+    private func scheduleSavePlaybackState() {
+        playbackStateDirty = true
+        guard playbackSaveTimer == nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.flushPlaybackStateNow()
+            }
+        }
+        timer.tolerance = 5.0
+        playbackSaveTimer = timer
+    }
+
+    /// Immediately writes playback position to disk (called on Quit, Sleep, or debounced timer).
+    func flushPlaybackStateNow() {
+        playbackSaveTimer?.invalidate()
+        playbackSaveTimer = nil
+        guard playbackStateDirty else { return }
+        playbackStateDirty = false
+
+        let snapshot = PlaybackState(
+            isShuffled: settings.isShuffled,
+            playlistOrder: settings.isShuffled ? playlist.map(\.id) : [],
+            currentPhotoID: currentPhoto?.id,
+            currentIndex: currentIndex
+        )
+        PlaybackStateStore.save(snapshot)
     }
 
     /// Called by AppDelegate when desktop occlusion, Space, fullscreen, or sleep/lock state changes.
     func updateVisibilityState(isVisibleOnScreen: Bool) {
         guard settings.autoPauseWhenHidden else {
-            if isAutoPausedByVisibility { isAutoPausedByVisibility = false }
+            if isAutoPausedByVisibility {
+                isAutoPausedByVisibility = false
+                handleAutoPauseStateChange()
+            }
             return
         }
 
-        let wasAutoPaused = isAutoPausedByVisibility
+        let wasAutoPaused = isEffectivelyAutoPaused
         isAutoPausedByVisibility = !isVisibleOnScreen
+        handleAutoPauseStateChange(wasAutoPaused: wasAutoPaused)
+    }
 
-        if !isVisibleOnScreen {
-            // Suspend timer completely while hidden/fullscreen/asleep -> 0 CPU wakeups
+    private func handleAutoPauseStateChange(wasAutoPaused: Bool? = nil) {
+        let nowPaused = isEffectivelyAutoPaused
+
+        if nowPaused {
+            // Suspend timer & cancel any pending network preloads -> 0 CPU wakeups & 0 KB traffic
             slideshowTimer?.invalidate()
             slideshowTimer = nil
+            preloadTask?.cancel()
+            preloadTask = nil
+            flushPlaybackStateNow()
             return
         }
 
-        if wasAutoPaused && isVisibleOnScreen {
-            // Catch up immediately with a fresh photo if the interval elapsed while widget was hidden
+        let cameBackFromPause = wasAutoPaused ?? (slideshowTimer == nil)
+        if cameBackFromPause {
             let elapsed = Date().timeIntervalSince(lastPhotoChangeDate)
             if !settings.isPaused && isWidgetVisible && playlist.count > 1 && elapsed >= max(3.0, settings.intervalSeconds) {
                 nextPhoto()
             } else {
                 restartSlideshowTimer()
+                if currentImage == nil && !playlist.isEmpty {
+                    loadCurrentImage()
+                }
             }
-            // Catch up auto-sync if sync interval elapsed while Mac was asleep/hidden
-            if settings.autoSyncMinutes > 0 && !isSyncing {
+            if settings.autoSyncMinutes > 0 && !isSyncing && isOnline {
                 let syncElapsed = Date().timeIntervalSince(lastAutoSyncDate)
                 if syncElapsed >= TimeInterval(settings.autoSyncMinutes * 60) {
                     Task { await refreshAllAlbums() }
@@ -394,7 +579,7 @@ final class AppState: ObservableObject {
         launchAtLogin = LoginItemHelper.isEnabled()
     }
 
-    // MARK: - Image Streaming (RAM-only)
+    // MARK: - Image Streaming (RAM-only, aspect-aware)
 
     private func loadCurrentImage() {
         imageLoadTask?.cancel()
@@ -402,23 +587,31 @@ final class AppState: ObservableObject {
             currentImage = nil
             return
         }
-        let targetPixels = widgetPixelSize
+        guard isOnline else { return }
+
+        let targetSize = widgetPixelSize
+        let cropToFill = (settings.displayMode == .fill)
         isLoadingImage = (currentImage == nil)
 
         imageLoadTask = Task { [weak self] in
             guard let self else { return }
-            let image = await MemoryImageLoader.shared.loadImage(for: photo, maxDimension: targetPixels)
+            let image = await MemoryImageLoader.shared.loadImage(
+                for: photo,
+                targetPixelSize: targetSize,
+                cropToFill: cropToFill
+            )
             guard !Task.isCancelled else { return }
             if let image {
                 self.consecutiveLoadFailures = 0
                 self.currentImage = image
                 self.isLoadingImage = false
-                self.preloadNextImage()
+                if !self.isEffectivelyAutoPaused {
+                    self.preloadNextImage()
+                }
             } else {
                 self.isLoadingImage = false
-                // Auto-skip a broken/deleted photo URL (capped to avoid looping when offline)
                 let maxSkips = min(5, self.playlist.count - 1)
-                if self.playlist.count > 1 && self.consecutiveLoadFailures < maxSkips {
+                if self.isOnline && self.playlist.count > 1 && self.consecutiveLoadFailures < maxSkips {
                     self.consecutiveLoadFailures += 1
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return }
@@ -430,21 +623,31 @@ final class AppState: ObservableObject {
 
     private func preloadNextImage() {
         preloadTask?.cancel()
-        guard playlist.count > 1 else { return }
+        guard playlist.count > 1, isOnline, !isEffectivelyAutoPaused else { return }
         let nextIdx = (currentIndex + 1) % playlist.count
         let nextPhoto = playlist[nextIdx]
-        let targetPixels = widgetPixelSize
+        let targetSize = widgetPixelSize
+        let cropToFill = (settings.displayMode == .fill)
 
         preloadTask = Task {
-            _ = await MemoryImageLoader.shared.loadImage(for: nextPhoto, maxDimension: targetPixels)
+            _ = await MemoryImageLoader.shared.loadImage(
+                for: nextPhoto,
+                targetPixelSize: targetSize,
+                cropToFill: cropToFill
+            )
         }
     }
 
     // MARK: - Timers & Settings Reactivity
 
     private func handleSettingsChanged(oldValue: AppSettings, newValue: AppSettings) {
-        if oldValue.isShuffled != newValue.isShuffled || oldValue.skipVideos != newValue.skipVideos {
-            rebuildPlaylist(keepCurrentIfPossible: true)
+        if oldValue.isShuffled != newValue.isShuffled {
+            syncPlaylistPreservingProgress(forceReshuffle: newValue.isShuffled)
+        } else if oldValue.skipVideos != newValue.skipVideos {
+            syncPlaylistPreservingProgress(forceReshuffle: false)
+        }
+        if oldValue.displayMode != newValue.displayMode && currentPhoto != nil {
+            loadCurrentImage()
         }
         if oldValue.intervalSeconds != newValue.intervalSeconds || oldValue.isPaused != newValue.isPaused {
             restartSlideshowTimer()
@@ -452,12 +655,14 @@ final class AppState: ObservableObject {
         if oldValue.autoSyncMinutes != newValue.autoSyncMinutes {
             restartAutoSyncTimer()
         }
-        if oldValue.autoPauseWhenHidden != newValue.autoPauseWhenHidden {
+        if oldValue.autoPauseWhenHidden != newValue.autoPauseWhenHidden ||
+            oldValue.pauseInLowPowerMode != newValue.pauseInLowPowerMode {
             if !newValue.autoPauseWhenHidden {
                 isAutoPausedByVisibility = false
             } else if let visible = checkWidgetVisible?() {
-                updateVisibilityState(isVisibleOnScreen: visible)
+                isAutoPausedByVisibility = !visible
             }
+            handleAutoPauseStateChange()
         }
         if oldValue.windowPlacement != newValue.windowPlacement ||
             oldValue.isPositionLocked != newValue.isPositionLocked {
@@ -469,14 +674,16 @@ final class AppState: ObservableObject {
         slideshowTimer?.invalidate()
         slideshowTimer = nil
 
-        guard !settings.isPaused else { return }
-        if settings.autoPauseWhenHidden && isAutoPausedByVisibility {
-            return
-        }
+        guard !settings.isPaused, !isEffectivelyAutoPaused else { return }
         let interval = max(3.0, settings.intervalSeconds)
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isWidgetVisible, self.playlist.count > 1 else { return }
+                if self.isEffectivelyAutoPaused {
+                    self.slideshowTimer?.invalidate()
+                    self.slideshowTimer = nil
+                    return
+                }
                 if self.settings.autoPauseWhenHidden {
                     let visibleNow = self.checkWidgetVisible?() ?? true
                     if !visibleNow {
@@ -500,6 +707,7 @@ final class AppState: ObservableObject {
         let timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if self.isEffectivelyAutoPaused { return }
                 if self.settings.autoPauseWhenHidden && !(self.checkWidgetVisible?() ?? true) {
                     return
                 }

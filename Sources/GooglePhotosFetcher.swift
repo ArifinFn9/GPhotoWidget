@@ -419,17 +419,22 @@ final class MemoryImageLoader {
         self.session = URLSession(configuration: config)
     }
 
-    func loadImage(for photo: PhotoItem, maxDimension: Int) async -> NSImage? {
-        let bucket = ((maxDimension + 299) / 300) * 300
-        let cacheKey = "\(photo.id)@\(bucket)"
+    func loadImage(for photo: PhotoItem, targetPixelSize: CGSize, cropToFill: Bool) async -> NSImage? {
+        // Quantize width & height into 120px buckets to avoid cache churn on minor resizes
+        let bw = max(360, min(((Int(targetPixelSize.width) + 119) / 120) * 120, 1920))
+        let bh = max(360, min(((Int(targetPixelSize.height) + 119) / 120) * 120, 1920))
+        let modeTag = cropToFill ? "c" : "f"
+        let cacheKey = "\(photo.id)@\(bw)x\(bh)\(modeTag)"
+
         if let existing = cache.object(forKey: cacheKey as NSString) {
             return existing
         }
         if let existingTask = inFlight[cacheKey] {
             return await existingTask.value
         }
-        guard let url = photo.sizedURL(maxDimension: bucket) else { return nil }
+        guard let url = photo.sizedURL(pixelWidth: bw, pixelHeight: bh, cropToFill: cropToFill) else { return nil }
         let session = self.session
+        let maxDim = max(bw, bh)
 
         let task = Task<NSImage?, Never> {
             do {
@@ -438,7 +443,7 @@ final class MemoryImageLoader {
                     return nil
                 }
                 let decoded = await Task.detached(priority: .userInitiated) {
-                    Self.downsampleImage(data: data, maxPixelSize: bucket)
+                    Self.downsampleImage(data: data, maxPixelSize: maxDim)
                 }.value
                 guard let decoded else { return nil }
                 self.cache.setObject(decoded.image, forKey: cacheKey as NSString, cost: decoded.bitmapBytes)

@@ -13,8 +13,9 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 - **Cross-Album Shuffle:** Combine photos from all enabled albums into a unified slideshow with an optional **Shuffle** switch.
 - **Skip Videos (Photos Only):** Automatically detects videos inside shared albums so they can be skipped for a photo-only slideshow.
 - **Native macOS Desktop Widget Feel:** Borderless rounded frame pinned to the desktop layer (behind normal app windows), smooth crossfade transitions, free drag & resize (plus quick presets), and **Fill Frame** or **Original Aspect Ratio (Blur BG)** modes.
-- **Pure RAM Streaming (0 MB Photo Storage):** Decodes and downsamples photos off the main thread into a lean in-memory cache (~24 MB decoded RAM cap) — never fills up your SSD, with instant startup via a tiny URL index cache.
-- **Smart Auto-Pause (0 Idle CPU Wakeups):** Suspends slideshow timers completely while using fullscreen apps, when covered by other windows, or when your Mac screen is locked/asleep, then resumes with a fresh photo once the desktop is visible again.
+- **Resume Playback & Diff-Sync:** Remembers your exact photo position and shuffled queue across restarts (in a ~30 KB JSON state file with SSD-friendly debounced saves) and splices newly added photos into the remaining unseen queue without resetting progress.
+- **Pure RAM Streaming (0 MB Photo Storage):** Requests photos matched to your widget's exact aspect ratio (saving ~30–40% data), decodes off the main thread into a lean in-memory cache (~24 MB decoded RAM cap), and starts up in <1 second.
+- **Smart Auto-Pause & Wi-Fi Aware:** Suspends timers and preloading completely when hidden, fullscreen, asleep, or in **Low Power Mode** (0 idle CPU wakeups & 0 KB traffic), and waits silently for Wi-Fi after boot/wake via `NWPathMonitor`.
 - **Auto-Sync & Launch at Login:** Periodically checks shared albums for new photos added from your phone (every 5 min – 1 hour, or manual) and supports launching automatically at login.
 
 ## Requirements
@@ -24,7 +25,7 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 
 ## Download
 
-Download `GPhotoWidget-v1.1.0-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
+Download `GPhotoWidget-v1.2.0-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
 
 > Because the app is locally ad-hoc signed, right-click `GPhotoWidget.app` → **Open** on first launch (or allow it in *System Settings → Privacy & Security*).
 

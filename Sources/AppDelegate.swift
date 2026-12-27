@@ -46,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        state.flushPlaybackStateNow()
+    }
+
     /// Enables Cmd+C / Cmd+V / Cmd+X / Cmd+A inside Settings text fields for LSUIElement menu bar apps.
     private func setupEditMenu() {
         let mainMenu = NSMenu()
@@ -174,12 +178,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isScreenLockedOrAsleep = true
+                self?.state.flushPlaybackStateNow()
                 self?.recheckVisibility()
             }
         }
         wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isScreenLockedOrAsleep = true
+                self?.state.flushPlaybackStateNow()
                 self?.recheckVisibility()
             }
         }
@@ -340,9 +346,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let statusText: String
         if state.isSyncing {
             statusText = "Syncing albums..."
+        } else if !state.isOnline {
+            statusText = "Offline · Waiting for Wi-Fi"
         } else if state.totalPhotos > 0 {
-            let pauseNote = state.isAutoPausedByVisibility ? " · Auto-paused" : ""
-            statusText = "\(state.totalPhotos) photos from \(state.totalActiveAlbums) albums\(pauseNote)"
+            var suffix = ""
+            if state.settings.pauseInLowPowerMode && state.isLowPowerMode {
+                suffix = " · Low Power"
+            } else if state.settings.autoPauseWhenHidden && state.isAutoPausedByVisibility {
+                suffix = " · Auto-paused"
+            }
+            statusText = "\(state.currentIndex + 1)/\(state.totalPhotos) photos (\(state.totalActiveAlbums) albums)\(suffix)"
         } else {
             statusText = "No active photos"
         }
@@ -378,6 +391,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         shuffleItem.state = state.settings.isShuffled ? .on : .off
         menu.addItem(shuffleItem)
 
+        if state.settings.isShuffled && state.totalPhotos > 1 {
+            let reshuffleItem = NSMenuItem(title: "Reshuffle Queue", action: #selector(menuReshuffle), keyEquivalent: "")
+            reshuffleItem.target = self
+            menu.addItem(reshuffleItem)
+        }
+
         let skipVideosItem = NSMenuItem(title: "Skip Videos (Photos Only)", action: #selector(menuToggleSkipVideos), keyEquivalent: "")
         skipVideosItem.target = self
         skipVideosItem.state = state.settings.skipVideos ? .on : .off
@@ -412,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func menuTogglePause() { state.togglePause() }
     @objc private func menuRefresh() { Task { await state.refreshAllAlbums() } }
     @objc private func menuToggleShuffle() { state.toggleShuffle() }
+    @objc private func menuReshuffle() { state.reshuffleNow() }
     @objc private func menuToggleSkipVideos() { state.toggleSkipVideos() }
     @objc private func menuToggleLock() { state.settings.isPositionLocked.toggle() }
 
