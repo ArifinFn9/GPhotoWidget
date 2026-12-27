@@ -3,6 +3,9 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="GPhotoWidget"
+VERSION="1.1.0"
+BUILD_NUM="2"
+MIN_MACOS="14.0"
 BUILD_DIR="$PROJECT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
@@ -14,24 +17,48 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" /tmp/gphoto-module-cache
 export CLANG_MODULE_CACHE_PATH=/tmp/gphoto-module-cache
 export TMPDIR=/tmp
 
-echo "Compiling $APP_NAME..."
-swiftc \
-  -O \
-  -module-cache-path /tmp/gphoto-module-cache \
-  -framework AppKit \
-  -framework SwiftUI \
-  -framework Combine \
-  -framework WebKit \
-  "$PROJECT_DIR/Sources/Models.swift" \
-  "$PROJECT_DIR/Sources/GooglePhotosFetcher.swift" \
-  "$PROJECT_DIR/Sources/AppState.swift" \
-  "$PROJECT_DIR/Sources/WidgetView.swift" \
-  "$PROJECT_DIR/Sources/SettingsView.swift" \
-  "$PROJECT_DIR/Sources/AppDelegate.swift" \
-  "$PROJECT_DIR/Sources/main.swift" \
-  -o "$MACOS_DIR/$APP_NAME"
+SOURCES=(
+  "$PROJECT_DIR/Sources/Models.swift"
+  "$PROJECT_DIR/Sources/GooglePhotosFetcher.swift"
+  "$PROJECT_DIR/Sources/AppState.swift"
+  "$PROJECT_DIR/Sources/WidgetView.swift"
+  "$PROJECT_DIR/Sources/SettingsView.swift"
+  "$PROJECT_DIR/Sources/AppDelegate.swift"
+  "$PROJECT_DIR/Sources/main.swift"
+)
 
-cat > "$CONTENTS/Info.plist" << 'EOF'
+FRAMEWORKS=(
+  -framework AppKit
+  -framework SwiftUI
+  -framework Combine
+  -framework ImageIO
+  -framework WebKit
+)
+
+echo "Compiling $APP_NAME ($VERSION) for x86_64 (macOS $MIN_MACOS+)..."
+swiftc -O \
+  -target "x86_64-apple-macosx$MIN_MACOS" \
+  -module-cache-path /tmp/gphoto-module-cache \
+  "${FRAMEWORKS[@]}" \
+  "${SOURCES[@]}" \
+  -o "$BUILD_DIR/${APP_NAME}-x86_64"
+
+echo "Compiling $APP_NAME ($VERSION) for arm64 (macOS $MIN_MACOS+)..."
+swiftc -O \
+  -target "arm64-apple-macosx$MIN_MACOS" \
+  -module-cache-path /tmp/gphoto-module-cache \
+  "${FRAMEWORKS[@]}" \
+  "${SOURCES[@]}" \
+  -o "$BUILD_DIR/${APP_NAME}-arm64"
+
+echo "Creating Universal Binary..."
+lipo -create \
+  "$BUILD_DIR/${APP_NAME}-x86_64" \
+  "$BUILD_DIR/${APP_NAME}-arm64" \
+  -output "$MACOS_DIR/$APP_NAME"
+rm -f "$BUILD_DIR/${APP_NAME}-x86_64" "$BUILD_DIR/${APP_NAME}-arm64"
+
+cat > "$CONTENTS/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -53,11 +80,11 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>$BUILD_NUM</string>
     <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
+    <string>$MIN_MACOS</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
@@ -66,7 +93,7 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
 </plist>
 EOF
 
-# Generate a clean native AppIcon.icns directly (no temp dir issues)
+# Generate a clean native AppIcon.icns directly
 swift -module-cache-path /tmp/gphoto-module-cache - "$RESOURCES_DIR/AppIcon.icns" << 'SWIFT_EOF'
 import AppKit
 import Foundation
@@ -154,7 +181,7 @@ icns.append(body)
 try icns.write(to: URL(fileURLWithPath: outPath))
 SWIFT_EOF
 
-# Ad-hoc sign so macOS allows smooth local execution
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
-echo "Built successfully: $APP_BUNDLE"
+echo "Built Universal app: $APP_BUNDLE"
+lipo -info "$MACOS_DIR/$APP_NAME"

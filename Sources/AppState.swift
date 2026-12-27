@@ -34,10 +34,20 @@ final class AppState: ObservableObject {
     private var widgetPixelSize: Int = 900
     private var lastPhotoChangeDate: Date = Date()
     private var lastAutoSyncDate: Date = Date()
+    private var consecutiveLoadFailures: Int = 0
 
     init() {
         self.settings = SettingsStore.load()
         self.launchAtLogin = LoginItemHelper.isEnabled()
+
+        // Load lightweight URL index immediately so a photo displays in <1s on launch/boot
+        let cachedIndex = PhotoIndexCache.load()
+        if !cachedIndex.isEmpty {
+            let validIDs = Set(settings.albums.map(\.id))
+            self.photosByAlbum = cachedIndex.filter { validIDs.contains($0.key) }
+            rebuildPlaylist(keepCurrentIfPossible: false)
+        }
+
         restartSlideshowTimer()
         restartAutoSyncTimer()
 
@@ -115,6 +125,7 @@ final class AppState: ObservableObject {
     func removeAlbum(id: UUID) {
         settings.albums.removeAll { $0.id == id }
         photosByAlbum.removeValue(forKey: id)
+        PhotoIndexCache.save(photosByAlbum)
         rebuildPlaylist(keepCurrentIfPossible: true)
     }
 
@@ -144,6 +155,7 @@ final class AppState: ObservableObject {
                     isVideo: $0.isVideo
                 )
             }
+            PhotoIndexCache.save(photosByAlbum)
             rebuildPlaylist(keepCurrentIfPossible: true)
         }
     }
@@ -186,6 +198,7 @@ final class AppState: ObservableObject {
                     isVideo: $0.isVideo
                 )
             }
+            PhotoIndexCache.save(photosByAlbum)
             rebuildPlaylist(keepCurrentIfPossible: true)
         }
         return nil
@@ -239,6 +252,7 @@ final class AppState: ObservableObject {
             let photoOnlyCount = items.count - videoCount
 
             photosByAlbum[id] = items
+            PhotoIndexCache.save(photosByAlbum)
             settings.albums[idx].photoCount = photoOnlyCount
             settings.albums[idx].videoCount = videoCount
             settings.albums[idx].lastSynced = Date()
@@ -336,11 +350,20 @@ final class AppState: ObservableObject {
         let wasAutoPaused = isAutoPausedByVisibility
         isAutoPausedByVisibility = !isVisibleOnScreen
 
+        if !isVisibleOnScreen {
+            // Suspend timer completely while hidden/fullscreen/asleep -> 0 CPU wakeups
+            slideshowTimer?.invalidate()
+            slideshowTimer = nil
+            return
+        }
+
         if wasAutoPaused && isVisibleOnScreen {
             // Catch up immediately with a fresh photo if the interval elapsed while widget was hidden
             let elapsed = Date().timeIntervalSince(lastPhotoChangeDate)
             if !settings.isPaused && isWidgetVisible && playlist.count > 1 && elapsed >= max(3.0, settings.intervalSeconds) {
                 nextPhoto()
+            } else {
+                restartSlideshowTimer()
             }
             // Catch up auto-sync if sync interval elapsed while Mac was asleep/hidden
             if settings.autoSyncMinutes > 0 && !isSyncing {
@@ -349,6 +372,8 @@ final class AppState: ObservableObject {
                     Task { await refreshAllAlbums() }
                 }
             }
+        } else if slideshowTimer == nil && !settings.isPaused {
+            restartSlideshowTimer()
         }
     }
 
@@ -385,10 +410,21 @@ final class AppState: ObservableObject {
             let image = await MemoryImageLoader.shared.loadImage(for: photo, maxDimension: targetPixels)
             guard !Task.isCancelled else { return }
             if let image {
+                self.consecutiveLoadFailures = 0
                 self.currentImage = image
+                self.isLoadingImage = false
+                self.preloadNextImage()
+            } else {
+                self.isLoadingImage = false
+                // Auto-skip a broken/deleted photo URL (capped to avoid looping when offline)
+                let maxSkips = min(5, self.playlist.count - 1)
+                if self.playlist.count > 1 && self.consecutiveLoadFailures < maxSkips {
+                    self.consecutiveLoadFailures += 1
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { return }
+                    self.nextPhoto()
+                }
             }
-            self.isLoadingImage = false
-            self.preloadNextImage()
         }
     }
 
@@ -434,18 +470,25 @@ final class AppState: ObservableObject {
         slideshowTimer = nil
 
         guard !settings.isPaused else { return }
+        if settings.autoPauseWhenHidden && isAutoPausedByVisibility {
+            return
+        }
         let interval = max(3.0, settings.intervalSeconds)
-        slideshowTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isWidgetVisible, self.playlist.count > 1 else { return }
                 if self.settings.autoPauseWhenHidden {
                     let visibleNow = self.checkWidgetVisible?() ?? true
-                    self.isAutoPausedByVisibility = !visibleNow
-                    guard visibleNow else { return }
+                    if !visibleNow {
+                        self.updateVisibilityState(isVisibleOnScreen: false)
+                        return
+                    }
                 }
                 self.nextPhoto()
             }
         }
+        timer.tolerance = min(interval * 0.15, 5.0)
+        slideshowTimer = timer
     }
 
     private func restartAutoSyncTimer() {
@@ -454,7 +497,7 @@ final class AppState: ObservableObject {
 
         let minutes = settings.autoSyncMinutes
         guard minutes > 0 else { return }
-        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(minutes * 60), repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.settings.autoPauseWhenHidden && !(self.checkWidgetVisible?() ?? true) {
@@ -463,6 +506,8 @@ final class AppState: ObservableObject {
                 await self.refreshAllAlbums()
             }
         }
+        timer.tolerance = 60.0
+        autoSyncTimer = timer
     }
 }
 

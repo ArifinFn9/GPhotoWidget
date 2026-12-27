@@ -8,13 +8,14 @@ final class WidgetWindow: NSWindow {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private var state: AppState!
     private var statusItem: NSStatusItem!
+    private var statusMenu: NSMenu!
     private var widgetWindow: WidgetWindow!
     private var settingsWindow: NSWindow?
-    private var cancellables = Set<AnyCancellable>()
     private var isScreenLockedOrAsleep = false
+    private var visibilityCheckTask: Task<Void, Never>?
 
     private let frameKey = "GPhotoWidget.WindowFrame.v1"
 
@@ -38,7 +39,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupWidgetWindow()
         setupVisibilityObservers()
         setupMenuBar()
-        observeStateForMenuUpdates()
 
         // If no albums configured yet, also show Settings on first launch
         if state.settings.albums.isEmpty {
@@ -214,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.recheckVisibility()
+                self?.scheduleVisibilityRecheck()
             }
         }
 
@@ -233,7 +233,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private func scheduleVisibilityRecheck() {
+        visibilityCheckTask?.cancel()
+        visibilityCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            self?.recheckVisibility()
+        }
+    }
+
     private func recheckVisibility() {
+        visibilityCheckTask?.cancel()
         state.updateVisibilityState(isVisibleOnScreen: isWidgetActuallyVisible())
     }
 
@@ -306,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return !allPointsCovered
     }
 
-    // MARK: - Menu Bar
+    // MARK: - Menu Bar (lazy rebuild on open — zero idle allocations)
 
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -314,20 +324,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.image = NSImage(systemSymbolName: "photo.on.rectangle.angled", accessibilityDescription: "GPhotoWidget")
             button.image?.isTemplate = true
         }
-        rebuildMenu()
+        statusMenu = NSMenu()
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
     }
 
-    private func observeStateForMenuUpdates() {
-        state.objectWillChange
-            .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
-            .sink { [weak self] _ in
-                self?.rebuildMenu()
-            }
-            .store(in: &cancellables)
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu == statusMenu else { return }
+        populateMenu(menu)
     }
 
-    private func rebuildMenu() {
-        let menu = NSMenu()
+    private func populateMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
 
         let statusText: String
         if state.isSyncing {
@@ -397,8 +405,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let quitItem = NSMenuItem(title: "Quit", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
-
-        statusItem.menu = menu
     }
 
     @objc private func menuNext() { state.nextPhoto() }

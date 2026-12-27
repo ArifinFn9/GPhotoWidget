@@ -80,7 +80,7 @@ struct AlbumItem: Identifiable, Codable, Equatable {
     }
 }
 
-struct PhotoItem: Identifiable, Equatable, Hashable, Sendable {
+struct PhotoItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: String
     let baseURL: String
     let albumId: UUID
@@ -154,6 +154,41 @@ enum SettingsStore {
     static func save(_ settings: AppSettings) {
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+}
+
+/// Lightweight JSON index of album photo URLs (~20-40 KB text only, zero image files on disk)
+/// so the widget displays a photo instantly (<1s) on Mac boot/relaunch before background sync completes.
+enum PhotoIndexCache {
+    private static var cacheURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("GPhotoWidget", isDirectory: true)
+            .appendingPathComponent("album-index.json")
+    }
+
+    static func load() -> [UUID: [PhotoItem]] {
+        guard let data = try? Data(contentsOf: cacheURL),
+              let raw = try? JSONDecoder().decode([String: [PhotoItem]].self, from: data) else {
+            return [:]
+        }
+        var result: [UUID: [PhotoItem]] = [:]
+        for (key, value) in raw {
+            if let uuid = UUID(uuidString: key) {
+                result[uuid] = value
+            }
+        }
+        return result
+    }
+
+    static func save(_ map: [UUID: [PhotoItem]]) {
+        let stringKeyed = Dictionary(uniqueKeysWithValues: map.map { ($0.key.uuidString, $0.value) })
+        let dir = cacheURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(stringKeyed) {
+            try? data.write(to: cacheURL, options: .atomic)
         }
     }
 }

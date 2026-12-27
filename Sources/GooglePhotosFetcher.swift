@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import WebKit
 
 struct AlbumFetchResult: Sendable {
@@ -33,6 +34,21 @@ enum FetchError: LocalizedError {
 
 final class GooglePhotosFetcher: Sendable {
     static let shared = GooglePhotosFetcher()
+
+    // Precompiled regexes (allocated once for the entire app lifetime)
+    private static let tupleRegex = try? NSRegularExpression(
+        pattern: #"\[\s*"(https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[^"]+)"\s*,\s*(\d+)\s*,\s*(\d+)"#,
+        options: []
+    )
+    private static let looseRegex = try? NSRegularExpression(
+        pattern: #"https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[A-Za-z0-9_\-]+"#,
+        options: []
+    )
+    private static let titleRegexes: [NSRegularExpression] = [
+        #"<meta\s+property="og:title"\s+content="([^"]+)""#,
+        #"<meta\s+content="([^"]+)"\s+property="og:title""#,
+        #"<title>([^<]+)</title>"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
     private let session: URLSession
 
@@ -70,7 +86,6 @@ final class GooglePhotosFetcher: Sendable {
                 lastError = FetchError.noPhotosFound
             } catch {
                 lastError = error
-                // Do not retry if completely offline or invalid URL
                 if case FetchError.invalidURL = error { throw error }
             }
             if attempt < 2 {
@@ -120,8 +135,7 @@ final class GooglePhotosFetcher: Sendable {
 
         // Pattern 1: Structured AF_initDataCallback entries:
         // ["https://lh3.googleusercontent.com/pw/...", 4032, 3024] (supports /pw/ and /lr/)
-        let tuplePattern = #"\[\s*"(https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[^"]+)"\s*,\s*(\d+)\s*,\s*(\d+)"#
-        if let regex = try? NSRegularExpression(pattern: tuplePattern, options: []) {
+        if let regex = tupleRegex {
             let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
             let matches = regex.matches(in: html, options: [], range: nsRange)
 
@@ -160,26 +174,23 @@ final class GooglePhotosFetcher: Sendable {
         }
 
         // Pattern 2: Fallback scan (also supports escaped slashes https:\/\/...)
-        if photos.isEmpty {
-            let loosePattern = #"https:\\?/\\?/lh3\.googleusercontent\.com\\?/(?:pw|lr)\\?/[A-Za-z0-9_\-]+"#
-            if let regex = try? NSRegularExpression(pattern: loosePattern, options: []) {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = regex.matches(in: html, options: [], range: nsRange)
-                for (idx, match) in matches.enumerated() {
-                    guard let range = Range(match.range, in: html) else { continue }
-                    let cleanURL = unescapeGoogleString(String(html[range]))
-                    let nextStart: String.Index = {
-                        if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
-                            return nr.lowerBound
-                        }
-                        return html.endIndex
-                    }()
-                    let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
-                    let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
-
-                    if seen.insert(cleanURL).inserted {
-                        photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
+        if photos.isEmpty, let regex = looseRegex {
+            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            let matches = regex.matches(in: html, options: [], range: nsRange)
+            for (idx, match) in matches.enumerated() {
+                guard let range = Range(match.range, in: html) else { continue }
+                let cleanURL = unescapeGoogleString(String(html[range]))
+                let nextStart: String.Index = {
+                    if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
+                        return nr.lowerBound
                     }
+                    return html.endIndex
+                }()
+                let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
+                let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
+
+                if seen.insert(cleanURL).inserted {
+                    photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
                 }
             }
         }
@@ -215,14 +226,9 @@ final class GooglePhotosFetcher: Sendable {
     }
 
     private static func extractTitle(from html: String) -> String? {
-        let patterns = [
-            #"<meta\s+property="og:title"\s+content="([^"]+)""#,
-            #"<meta\s+content="([^"]+)"\s+property="og:title""#,
-            #"<title>([^<]+)</title>"#
-        ]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: html, options: [], range: NSRange(html.startIndex..<html.endIndex, in: html)),
+        let fullRange = NSRange(html.startIndex..<html.endIndex, in: html)
+        for regex in titleRegexes {
+            if let match = regex.firstMatch(in: html, options: [], range: fullRange),
                match.numberOfRanges >= 2,
                let range = Range(match.range(at: 1), in: html),
                let cleaned = cleanAlbumTitle(String(html[range])) {
@@ -251,7 +257,7 @@ final class GooglePhotosFetcher: Sendable {
     }
 }
 
-/// Hidden WKWebView fallback with redirect-aware polling (waits cleanly for SPA hydration instead of failing early).
+/// Hidden WKWebView fallback using non-persistent storage (zero disk WebKit cache, cleaner RAM teardown).
 @MainActor
 private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
@@ -267,7 +273,7 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
         try await withCheckedThrowingContinuation { cont in
             self.continuation = cont
             let config = WKWebViewConfiguration()
-            config.websiteDataStore = .default()
+            config.websiteDataStore = .nonPersistent()
             let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
             wv.navigationDelegate = self
             self.webView = wv
@@ -280,12 +286,10 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
     }
 
     private func pollUntilLoaded() async {
-        // Poll up to 18 seconds (22 iterations x 0.8s) so slow redirects & SPA hydration never fail prematurely
         for attempt in 0..<22 {
             try? await Task.sleep(nanoseconds: 800_000_000)
             guard !Task.isCancelled, let wv = self.webView else { return }
 
-            // Wait while short-link redirect is still in flight
             let currentHost = wv.url?.host?.lowercased() ?? ""
             if currentHost.isEmpty || currentHost.contains("goo.gl") {
                 continue
@@ -328,7 +332,6 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
             let domEntries = dict["items"] as? [[String: Any]] ?? []
             let rawTitle = (dict["title"] as? String).flatMap { GooglePhotosFetcher.cleanAlbumTitle($0) }
 
-            // First parse the full HTML payload (gets ALL photos in the album, not just viewport)
             let parsedFromHTML = GooglePhotosFetcher.parseHTML(html)
 
             var domVideoSet = Set<String>()
@@ -341,7 +344,6 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
             }
 
             if !parsedFromHTML.photos.isEmpty {
-                // Merge DOM video hints with HTML metadata so video detection is maximally accurate
                 let merged = parsedFromHTML.photos.map { p in
                     FetchedPhoto(
                         baseURL: p.baseURL,
@@ -366,47 +368,50 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
-        // Ignore cancelled navigations caused by normal redirects (NSURLErrorCancelled = -999)
         if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
             return
         }
-        // Only abort immediately on true offline/DNS failures
         if nsErr.domain == NSURLErrorDomain &&
             (nsErr.code == NSURLErrorNotConnectedToInternet || nsErr.code == NSURLErrorCannotFindHost) {
             finishWithError(FetchError.networkError(error.localizedDescription))
         }
     }
 
-    private func finish(with result: AlbumFetchResult) {
+    private func cleanupWebView() {
         pollTask?.cancel()
         pollTask = nil
+        webView?.navigationDelegate = nil
         webView?.stopLoading()
+        webView?.loadHTMLString("", baseURL: nil)
         webView = nil
+    }
+
+    private func finish(with result: AlbumFetchResult) {
+        cleanupWebView()
         continuation?.resume(returning: result)
         continuation = nil
     }
 
     private func finishWithError(_ error: Error) {
-        pollTask?.cancel()
-        pollTask = nil
-        webView?.stopLoading()
-        webView = nil
+        cleanupWebView()
         continuation?.resume(throwing: error)
         continuation = nil
     }
 }
 
-/// Pure in-memory image cache kept intentionally lean (max 6 images / ~16 MB RAM, zero disk cache).
+/// Pure in-memory image loader that decodes & downsamples off the main thread
+/// and tracks real decoded RGBA bitmap byte cost (zero disk cache, max ~24 MB decoded RAM).
 @MainActor
 final class MemoryImageLoader {
     static let shared = MemoryImageLoader()
 
     private let cache = NSCache<NSString, NSImage>()
     private let session: URLSession
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
 
     private init() {
         cache.countLimit = 6
-        cache.totalCostLimit = 16 * 1024 * 1024 // ~16 MB max RAM for image cache
+        cache.totalCostLimit = 24 * 1024 * 1024 // True decoded RGBA bitmap ceiling (~24 MB)
         let config = URLSessionConfiguration.ephemeral // Zero disk cache
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -420,19 +425,51 @@ final class MemoryImageLoader {
         if let existing = cache.object(forKey: cacheKey as NSString) {
             return existing
         }
+        if let existingTask = inFlight[cacheKey] {
+            return await existingTask.value
+        }
         guard let url = photo.sizedURL(maxDimension: bucket) else { return nil }
-        do {
-            let (data, response) = try await session.data(from: url)
-            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+        let session = self.session
+
+        let task = Task<NSImage?, Never> {
+            do {
+                let (data, response) = try await session.data(from: url)
+                if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                    return nil
+                }
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    Self.downsampleImage(data: data, maxPixelSize: bucket)
+                }.value
+                guard let decoded else { return nil }
+                self.cache.setObject(decoded.image, forKey: cacheKey as NSString, cost: decoded.bitmapBytes)
+                return decoded.image
+            } catch {
                 return nil
             }
-            if let image = NSImage(data: data) {
-                cache.setObject(image, forKey: cacheKey as NSString, cost: data.count)
-                return image
-            }
-        } catch {
+        }
+
+        inFlight[cacheKey] = task
+        let result = await task.value
+        inFlight.removeValue(forKey: cacheKey)
+        return result
+    }
+
+    nonisolated private static func downsampleImage(data: Data, maxPixelSize: Int) -> (image: NSImage, bitmapBytes: Int)? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
             return nil
         }
-        return nil
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        let bitmapBytes = max(cgImage.bytesPerRow * cgImage.height, 1)
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        return (image, bitmapBytes)
     }
 }
