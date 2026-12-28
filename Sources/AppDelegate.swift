@@ -114,13 +114,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         switch state.settings.windowPlacement {
         case .desktop:
-            // Sits right on the desktop wallpaper behind normal windows, like native macOS widgets
+            // Sits right on the desktop wallpaper behind normal windows, and hides automatically during Mission Control (.transient)
             let desktopLevel = Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
             window.level = NSWindow.Level(rawValue: desktopLevel)
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            window.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
         case .floating:
             window.level = .floating
-            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
         }
 
         window.isMovableByWindowBackground = !state.settings.isPositionLocked

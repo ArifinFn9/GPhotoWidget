@@ -3,8 +3,8 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="GPhotoWidget"
-VERSION="1.2.1"
-BUILD_NUM="4"
+VERSION="1.2.2"
+BUILD_NUM="5"
 MIN_MACOS="14.0"
 BUILD_DIR="$PROJECT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"

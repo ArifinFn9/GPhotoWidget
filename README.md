@@ -25,7 +25,7 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 
 ## Download
 
-Download `GPhotoWidget-v1.2.1-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
+Download `GPhotoWidget-v1.2.2-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
 
 > Because the app is locally ad-hoc signed, right-click `GPhotoWidget.app` → **Open** on first launch (or allow it in *System Settings → Privacy & Security*).
 
