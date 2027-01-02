@@ -28,6 +28,59 @@ enum WindowPlacement: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum DimStyle: String, Codable, CaseIterable, Identifiable {
+    case monochrome = "monochrome"
+    case off = "off"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .monochrome: return "Automatic (Monochrome)"
+        case .off: return "Full Color"
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = (raw == "off") ? .off : .monochrome
+    }
+}
+
+enum OrientationFilter: String, Codable, CaseIterable, Identifiable {
+    case all = "all"
+    case matchWidget = "matchWidget"
+    case portraitOnly = "portraitOnly"
+    case landscapeOnly = "landscapeOnly"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .all: return "All Photos"
+        case .matchWidget: return "Match Widget Shape (Auto)"
+        case .portraitOnly: return "Portrait Only"
+        case .landscapeOnly: return "Landscape Only"
+        }
+    }
+}
+
+enum AlbumBadgeMode: String, Codable, CaseIterable, Identifiable {
+    case hoverOnly = "hoverOnly"
+    case always = "always"
+    case hidden = "hidden"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .hoverOnly: return "Hover Only (Clean Widget)"
+        case .always: return "Always Visible"
+        case .hidden: return "Hidden"
+        }
+    }
+}
+
 struct AlbumItem: Identifiable, Codable, Equatable {
     let id: UUID
     var url: String
@@ -35,6 +88,7 @@ struct AlbumItem: Identifiable, Codable, Equatable {
     var isEnabled: Bool
     var photoCount: Int
     var videoCount: Int
+    var expectedItemCount: Int?
     var lastSynced: Date?
     var lastError: String?
 
@@ -45,6 +99,7 @@ struct AlbumItem: Identifiable, Codable, Equatable {
         isEnabled: Bool = true,
         photoCount: Int = 0,
         videoCount: Int = 0,
+        expectedItemCount: Int? = nil,
         lastSynced: Date? = nil,
         lastError: String? = nil
     ) {
@@ -54,6 +109,7 @@ struct AlbumItem: Identifiable, Codable, Equatable {
         self.isEnabled = isEnabled
         self.photoCount = photoCount
         self.videoCount = videoCount
+        self.expectedItemCount = expectedItemCount
         self.lastSynced = lastSynced
         self.lastError = lastError
     }
@@ -66,6 +122,7 @@ struct AlbumItem: Identifiable, Codable, Equatable {
         isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         photoCount = try c.decodeIfPresent(Int.self, forKey: .photoCount) ?? 0
         videoCount = try c.decodeIfPresent(Int.self, forKey: .videoCount) ?? 0
+        expectedItemCount = try c.decodeIfPresent(Int.self, forKey: .expectedItemCount)
         lastSynced = try c.decodeIfPresent(Date.self, forKey: .lastSynced)
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
@@ -82,12 +139,51 @@ struct AlbumItem: Identifiable, Codable, Equatable {
 
 struct PhotoItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: String
+    let mediaID: String?
     let baseURL: String
     let albumId: UUID
     let albumName: String
     let width: Int
     let height: Int
     let isVideo: Bool
+
+    init(
+        id: String,
+        mediaID: String? = nil,
+        baseURL: String,
+        albumId: UUID,
+        albumName: String,
+        width: Int,
+        height: Int,
+        isVideo: Bool
+    ) {
+        self.id = id
+        self.mediaID = mediaID
+        self.baseURL = baseURL
+        self.albumId = albumId
+        self.albumName = albumName
+        self.width = width
+        self.height = height
+        self.isVideo = isVideo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        mediaID = try c.decodeIfPresent(String.self, forKey: .mediaID)
+        baseURL = try c.decode(String.self, forKey: .baseURL)
+        albumId = try c.decode(UUID.self, forKey: .albumId)
+        albumName = try c.decode(String.self, forKey: .albumName)
+        width = try c.decode(Int.self, forKey: .width)
+        height = try c.decode(Int.self, forKey: .height)
+        isVideo = try c.decode(Bool.self, forKey: .isVideo)
+    }
+
+    /// Stable identity key preferring Google Photos mediaID over URL so rotated URLs map cleanly.
+    var stableKey: String {
+        if let mediaID, !mediaID.isEmpty { return mediaID }
+        return id
+    }
 
     /// Returns a Google Photos URL sized cleanly to match the widget's exact pixel aspect ratio,
     /// saving ~30-40% bandwidth on portrait/wide widgets while keeping Retina sharpness.
@@ -122,7 +218,10 @@ struct AppSettings: Codable, Equatable {
     var pauseInLowPowerMode: Bool = true
     var displayMode: DisplayMode = .fill
     var windowPlacement: WindowPlacement = .desktop
-    var showAlbumLabel: Bool = true
+    var dimStyle: DimStyle = .monochrome
+    var orientationFilter: OrientationFilter = .all
+    var albumBadgeMode: AlbumBadgeMode = .hoverOnly
+    var showAlbumLabel: Bool = true // Legacy compatibility key
     var isPositionLocked: Bool = false
     var autoSyncMinutes: Int = 15 // 0 = manual
     var cornerRadius: Double = 24
@@ -140,7 +239,11 @@ struct AppSettings: Codable, Equatable {
         pauseInLowPowerMode = try c.decodeIfPresent(Bool.self, forKey: .pauseInLowPowerMode) ?? true
         displayMode = try c.decodeIfPresent(DisplayMode.self, forKey: .displayMode) ?? .fill
         windowPlacement = try c.decodeIfPresent(WindowPlacement.self, forKey: .windowPlacement) ?? .desktop
-        showAlbumLabel = try c.decodeIfPresent(Bool.self, forKey: .showAlbumLabel) ?? true
+        dimStyle = try c.decodeIfPresent(DimStyle.self, forKey: .dimStyle) ?? .monochrome
+        orientationFilter = try c.decodeIfPresent(OrientationFilter.self, forKey: .orientationFilter) ?? .all
+        let legacyShowLabel = try c.decodeIfPresent(Bool.self, forKey: .showAlbumLabel) ?? true
+        showAlbumLabel = legacyShowLabel
+        albumBadgeMode = try c.decodeIfPresent(AlbumBadgeMode.self, forKey: .albumBadgeMode) ?? (legacyShowLabel ? .hoverOnly : .hidden)
         isPositionLocked = try c.decodeIfPresent(Bool.self, forKey: .isPositionLocked) ?? false
         autoSyncMinutes = try c.decodeIfPresent(Int.self, forKey: .autoSyncMinutes) ?? 15
         cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 24

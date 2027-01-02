@@ -6,13 +6,44 @@ import WebKit
 struct AlbumFetchResult: Sendable {
     let albumTitle: String?
     let photos: [FetchedPhoto]
+    let expectedTotalCount: Int?
+    let hasMorePages: Bool
+    let isPartialFallback: Bool
+
+    init(
+        albumTitle: String?,
+        photos: [FetchedPhoto],
+        expectedTotalCount: Int? = nil,
+        hasMorePages: Bool = false,
+        isPartialFallback: Bool = false
+    ) {
+        self.albumTitle = albumTitle
+        self.photos = photos
+        self.expectedTotalCount = expectedTotalCount
+        self.hasMorePages = hasMorePages
+        self.isPartialFallback = isPartialFallback
+    }
 }
 
 struct FetchedPhoto: Sendable, Hashable {
+    let mediaID: String?
     let baseURL: String
     let width: Int
     let height: Int
     let isVideo: Bool
+
+    init(mediaID: String? = nil, baseURL: String, width: Int, height: Int, isVideo: Bool) {
+        self.mediaID = mediaID
+        self.baseURL = baseURL
+        self.width = width
+        self.height = height
+        self.isVideo = isVideo
+    }
+
+    var dedupKey: String {
+        if let mediaID, !mediaID.isEmpty { return mediaID }
+        return baseURL
+    }
 }
 
 enum FetchError: LocalizedError {
@@ -68,7 +99,10 @@ final class GooglePhotosFetcher: Sendable {
         self.session = URLSession(configuration: config)
     }
 
-    func fetchAlbum(urlString: String) async throws -> AlbumFetchResult {
+    func fetchAlbum(
+        urlString: String,
+        onProgress: (@Sendable (String) -> Void)? = nil
+    ) async throws -> AlbumFetchResult {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
@@ -76,11 +110,10 @@ final class GooglePhotosFetcher: Sendable {
             throw FetchError.invalidURL
         }
 
-        // Try up to 2 attempts to survive transient Google redirects / rate-limit hiccups
         var lastError: Error = FetchError.noPhotosFound
         for attempt in 1...2 {
             do {
-                let result = try await fetchAlbumOnce(url: url)
+                let result = try await fetchAlbumOnce(url: url, onProgress: onProgress)
                 if !result.photos.isEmpty {
                     return result
                 }
@@ -90,14 +123,21 @@ final class GooglePhotosFetcher: Sendable {
                 if case FetchError.invalidURL = error { throw error }
             }
             if attempt < 2 {
+                onProgress?("Retrying...")
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
             }
         }
         throw lastError
     }
 
-    private func fetchAlbumOnce(url: URL) async throws -> AlbumFetchResult {
-        // Primary fast path: direct HTTP GET + SSR payload parsing (AF_initDataCallback)
+    private func fetchAlbumOnce(
+        url: URL,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws -> AlbumFetchResult {
+        onProgress?("Syncing...")
+        var fastResult: AlbumFetchResult?
+
+        // Primary fast path: direct HTTP GET + structured AF_initDataCallback JSON parsing
         do {
             var req = URLRequest(url: url)
             req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -108,7 +148,13 @@ final class GooglePhotosFetcher: Sendable {
             if let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) {
                 let parsed = Self.parseHTML(html)
                 if !parsed.photos.isEmpty {
-                    return parsed
+                    let needsMorePages = parsed.hasMorePages ||
+                        (parsed.expectedTotalCount.map { $0 > parsed.photos.count } ?? false)
+                    if !needsMorePages {
+                        return parsed
+                    }
+                    fastResult = parsed
+                    onProgress?("Loading more (\(parsed.photos.count) found)...")
                 }
             }
         } catch let err as FetchError {
@@ -121,94 +167,436 @@ final class GooglePhotosFetcher: Sendable {
             }
         }
 
-        // Secondary robust fallback: hidden WKWebView with redirect-aware polling
-        let webResult = try await WebViewFallbackFetcher.fetch(url: url)
-        if webResult.photos.isEmpty {
-            throw FetchError.noPhotosFound
+        // Secondary path: hidden non-persistent WKWebView with XHR/fetch interception + auto-scroll pagination
+        do {
+            let webResult = try await WebViewFallbackFetcher.fetch(
+                url: url,
+                seedResult: fastResult,
+                onProgress: onProgress
+            )
+            if let seed = fastResult {
+                let merged = Self.mergePhotos(primary: seed.photos, additional: webResult.photos)
+                let finalTitle = webResult.albumTitle ?? seed.albumTitle
+                let expected = webResult.expectedTotalCount ?? seed.expectedTotalCount
+                let partial = webResult.isPartialFallback && merged.count <= seed.photos.count
+                return AlbumFetchResult(
+                    albumTitle: finalTitle,
+                    photos: merged,
+                    expectedTotalCount: expected,
+                    hasMorePages: false,
+                    isPartialFallback: partial
+                )
+            }
+            if !webResult.photos.isEmpty {
+                return webResult
+            }
+        } catch {
+            if let seed = fastResult, !seed.photos.isEmpty {
+                return seed
+            }
+            throw error
         }
-        return webResult
+
+        if let seed = fastResult, !seed.photos.isEmpty {
+            return seed
+        }
+        throw FetchError.noPhotosFound
     }
+
+    /// Merges photo arrays without duplicates (matching by mediaID or baseURL), preferring entries with richer metadata.
+    static func mergePhotos(primary: [FetchedPhoto], additional: [FetchedPhoto]) -> [FetchedPhoto] {
+        var result: [FetchedPhoto] = []
+        var indexByURL: [String: Int] = [:]
+        var indexByMediaID: [String: Int] = [:]
+
+        func upsert(_ photo: FetchedPhoto) {
+            let existingIdx: Int? = {
+                if let mid = photo.mediaID, let idx = indexByMediaID[mid] { return idx }
+                return indexByURL[photo.baseURL]
+            }()
+
+            if let idx = existingIdx {
+                let cur = result[idx]
+                let merged = FetchedPhoto(
+                    mediaID: cur.mediaID ?? photo.mediaID,
+                    baseURL: photo.baseURL.isEmpty ? cur.baseURL : photo.baseURL,
+                    width: cur.width > 0 ? cur.width : photo.width,
+                    height: cur.height > 0 ? cur.height : photo.height,
+                    isVideo: cur.isVideo || photo.isVideo
+                )
+                result[idx] = merged
+                indexByURL[merged.baseURL] = idx
+                if let mid = merged.mediaID { indexByMediaID[mid] = idx }
+            } else {
+                let newIdx = result.count
+                result.append(photo)
+                indexByURL[photo.baseURL] = newIdx
+                if let mid = photo.mediaID { indexByMediaID[mid] = newIdx }
+            }
+        }
+
+        for p in primary { upsert(p) }
+        for p in additional { upsert(p) }
+        return result
+    }
+
+    // MARK: - Structured JSON Parser for AF_initDataCallback
 
     static func parseHTML(_ html: String) -> AlbumFetchResult {
         autoreleasepool {
             let title = extractTitle(from: html)
-            var seen = Set<String>()
-            var photos: [FetchedPhoto] = []
 
-            // Pattern 1: Structured AF_initDataCallback entries:
-            // ["https://lh3.googleusercontent.com/pw/...", 4032, 3024] (supports /pw/ and /lr/)
-            if let regex = tupleRegex {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = regex.matches(in: html, options: [], range: nsRange)
-
-                for (idx, match) in matches.enumerated() {
-                    guard match.numberOfRanges >= 4,
-                          let fullRange = Range(match.range, in: html),
-                          let urlRange = Range(match.range(at: 1), in: html),
-                          let wRange = Range(match.range(at: 2), in: html),
-                          let hRange = Range(match.range(at: 3), in: html) else {
-                        continue
-                    }
-                    let rawURL = unescapeGoogleString(String(html[urlRange]))
-                    let cleanURL = PhotoItem.stripSizeSuffix(from: rawURL)
-                    let width = Int(html[wRange]) ?? 0
-                    let height = Int(html[hRange]) ?? 0
-
-                    guard width >= 100, height >= 100 else { continue }
-
-                    let nextStart: String.Index = {
-                        if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: html) {
-                            return nextRange.lowerBound
-                        }
-                        return html.endIndex
-                    }()
-                    let cappedEnd = html.index(fullRange.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
-                    let itemTail = html[fullRange.upperBound..<cappedEnd]
-                    let isVideo = isVideoMetadata(itemTail)
-
-                    if seen.insert(cleanURL).inserted {
-                        photos.append(FetchedPhoto(baseURL: cleanURL, width: width, height: height, isVideo: isVideo))
-                    } else if isVideo, let existingIdx = photos.firstIndex(where: { $0.baseURL == cleanURL }), !photos[existingIdx].isVideo {
-                        let existing = photos[existingIdx]
-                        photos[existingIdx] = FetchedPhoto(baseURL: existing.baseURL, width: existing.width, height: existing.height, isVideo: true)
-                    }
-                }
+            // 1. Structured JSON parse of AF_initDataCallback blocks (accurate per-item video/motion detection + pagination)
+            let structured = parseStructuredAFCallbacks(in: html, fallbackTitle: title)
+            if !structured.photos.isEmpty {
+                return structured
             }
 
-            // Pattern 2: Fallback scan (also supports escaped slashes https:\/\/...)
-            if photos.isEmpty, let regex = looseRegex {
-                let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-                let matches = regex.matches(in: html, options: [], range: nsRange)
-                for (idx, match) in matches.enumerated() {
-                    guard let range = Range(match.range, in: html) else { continue }
-                    let cleanURL = unescapeGoogleString(String(html[range]))
-                    let nextStart: String.Index = {
-                        if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
-                            return nr.lowerBound
-                        }
-                        return html.endIndex
-                    }()
-                    let cappedEnd = html.index(range.upperBound, offsetBy: 2500, limitedBy: nextStart) ?? nextStart
-                    let isVideo = isVideoMetadata(html[range.upperBound..<cappedEnd])
-
-                    if seen.insert(cleanURL).inserted {
-                        photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
-                    }
-                }
-            }
-
-            return AlbumFetchResult(albumTitle: title, photos: photos)
+            // 2. Emergency regex fallback if Google changes wrapper format
+            return parseHTMLRegexFallback(html, title: title)
         }
     }
 
-    private static func isVideoMetadata(_ slice: Substring) -> Bool {
+    /// Parses raw Google Photos batchexecute JSON chunks captured during auto-scroll pagination.
+    static func parseBatchExecutePayload(_ text: String) -> [FetchedPhoto] {
+        autoreleasepool {
+            var collected: [FetchedPhoto] = []
+            // batchexecute responses contain escaped JSON strings inside wrb.fr envelopes;
+            // extract nested JSON strings and also parse any top-level JSON arrays directly.
+            let lines = text.components(separatedBy: .newlines)
+            for line in lines {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.hasPrefix("[") else { continue }
+                guard let data = trimmed.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+                extractPhotosFromAnyJSON(json, into: &collected)
+            }
+            return mergePhotos(primary: collected, additional: [])
+        }
+    }
+
+    private static func parseStructuredAFCallbacks(in html: String, fallbackTitle: String?) -> AlbumFetchResult {
+        var bestPhotos: [FetchedPhoto] = []
+        var bestExpectedCount: Int?
+        var bestHasMorePages = false
+        var bestTitle: String? = fallbackTitle
+
+        let marker = "AF_initDataCallback("
+        var searchStart = html.startIndex
+
+        while let markerRange = html.range(of: marker, range: searchStart..<html.endIndex) {
+            searchStart = markerRange.upperBound
+            // Look for "data:" within the next 300 chars of this callback header
+            let headerEnd = html.index(markerRange.upperBound, offsetBy: 300, limitedBy: html.endIndex) ?? html.endIndex
+            guard let dataKeyRange = html.range(of: "data:", range: markerRange.upperBound..<headerEnd) else {
+                continue
+            }
+
+            // Advance past whitespace to the opening '['
+            var idx = dataKeyRange.upperBound
+            while idx < html.endIndex && html[idx].isWhitespace {
+                idx = html.index(after: idx)
+            }
+            guard idx < html.endIndex, html[idx] == "[" else { continue }
+
+            guard let arrayEnd = findMatchingJSONBracketEnd(in: html, openIndex: idx) else {
+                continue
+            }
+            searchStart = arrayEnd
+
+            let jsonSlice = String(html[idx..<arrayEnd])
+            guard jsonSlice.contains("lh3.googleusercontent.com"),
+                  let jsonData = jsonSlice.data(using: .utf8),
+                  let rootArray = try? JSONSerialization.jsonObject(with: jsonData) as? [Any] else {
+                continue
+            }
+
+            let extracted = extractAlbumPayload(from: rootArray)
+            if extracted.photos.count > bestPhotos.count {
+                bestPhotos = extracted.photos
+                bestExpectedCount = extracted.expectedTotalCount
+                bestHasMorePages = extracted.hasMorePages
+                if let t = extracted.albumTitle { bestTitle = t }
+            }
+        }
+
+        return AlbumFetchResult(
+            albumTitle: bestTitle,
+            photos: bestPhotos,
+            expectedTotalCount: bestExpectedCount,
+            hasMorePages: bestHasMorePages,
+            isPartialFallback: false
+        )
+    }
+
+    /// Walks a decoded `AF_initDataCallback` `data` array to extract media items, nextPageToken, and total count.
+    private static func extractAlbumPayload(from rootArray: [Any]) -> AlbumFetchResult {
+        var photos: [FetchedPhoto] = []
+        var nextPageToken: String?
+        var expectedCount: Int?
+        var albumTitle: String?
+
+        // Standard Google Photos shared album ds:1 layout:
+        // rootArray[1] = [[mediaID, [url, w, h, ...], timestamp, ..., {metadata}], ...]
+        // rootArray[2] = nextPageToken (String, non-empty when more pages exist)
+        // rootArray[3] = album metadata array (contains title at [1] and total item count at [21])
+        for (i, element) in rootArray.enumerated() {
+            if let candidateList = element as? [Any], !candidateList.isEmpty {
+                var parsedFromThisList: [FetchedPhoto] = []
+                for entry in candidateList {
+                    if let itemArr = entry as? [Any], let photo = parseMediaItemArray(itemArr) {
+                        parsedFromThisList.append(photo)
+                    }
+                }
+                if parsedFromThisList.count > photos.count {
+                    photos = parsedFromThisList
+                    // Check sibling element immediately after the items array for a continuation token
+                    if i + 1 < rootArray.count, let token = rootArray[i + 1] as? String {
+                        let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanToken.isEmpty && cleanToken.count >= 4 {
+                            nextPageToken = cleanToken
+                        }
+                    }
+                }
+            }
+        }
+
+        // Extract total count & album title from album metadata array (typically rootArray[3])
+        if rootArray.count > 3, let meta = rootArray[3] as? [Any] {
+            if meta.count > 1, let rawTitle = meta[1] as? String, let cleaned = cleanAlbumTitle(rawTitle) {
+                albumTitle = cleaned
+            }
+            if meta.count > 21, let count = meta[21] as? Int, count >= photos.count {
+                expectedCount = count
+            }
+        }
+
+        let merged = mergePhotos(primary: photos, additional: [])
+        let hasMore = (nextPageToken != nil) || (expectedCount.map { $0 > merged.count } ?? false)
+        return AlbumFetchResult(
+            albumTitle: albumTitle,
+            photos: merged,
+            expectedTotalCount: expectedCount,
+            hasMorePages: hasMore,
+            isPartialFallback: false
+        )
+    }
+
+    /// Recursively extracts photos from arbitrary decoded batchexecute JSON (including nested JSON strings).
+    private static func extractPhotosFromAnyJSON(_ obj: Any, into out: inout [FetchedPhoto]) {
+        if let arr = obj as? [Any] {
+            if let photo = parseMediaItemArray(arr) {
+                out.append(photo)
+                return
+            }
+            for item in arr {
+                extractPhotosFromAnyJSON(item, into: &out)
+            }
+        } else if let str = obj as? String, str.hasPrefix("["), str.contains("lh3.googleusercontent.com"),
+                  let data = str.data(using: .utf8),
+                  let nested = try? JSONSerialization.jsonObject(with: data) {
+            extractPhotosFromAnyJSON(nested, into: &out)
+        }
+    }
+
+    /// Parses a single structured Google Photos media item array:
+    /// `[mediaID: String, [baseURL: String, width: Int, height: Int, ...], ..., {metadataDict}]`
+    private static func parseMediaItemArray(_ item: [Any]) -> FetchedPhoto? {
+        guard item.count >= 2,
+              let mediaID = item[0] as? String,
+              mediaID.count >= 8,
+              !mediaID.hasPrefix("http"),
+              let mediaInfo = item[1] as? [Any],
+              mediaInfo.count >= 3,
+              let rawURL = mediaInfo[0] as? String,
+              isGooglePhotoMediaURL(rawURL) else {
+            return nil
+        }
+
+        let width = intValue(mediaInfo[1]) ?? 0
+        let height = intValue(mediaInfo[2]) ?? 0
+        guard width >= 100, height >= 100 else { return nil }
+
+        let cleanURL = PhotoItem.stripSizeSuffix(from: unescapeGoogleString(rawURL))
+        let isVideo = isStructuredItemVideo(item)
+
+        return FetchedPhoto(
+            mediaID: mediaID,
+            baseURL: cleanURL,
+            width: width,
+            height: height,
+            isVideo: isVideo
+        )
+    }
+
+    /// Inspects ONLY this single media item's metadata dictionaries/elements to accurately distinguish
+    /// true standalone videos from photos and Android Motion Photos (which carry key "139842850").
+    private static func isStructuredItemVideo(_ item: [Any]) -> Bool {
+        var hasVideoExtKey = false
+        var hasMotionPhotoKey = false
+        var hasVideoStreamOrMime = false
+
+        func inspect(_ value: Any, depth: Int) {
+            guard depth <= 4 else { return }
+            if let dict = value as? [String: Any] {
+                if dict["139842850"] != nil {
+                    hasMotionPhotoKey = true
+                }
+                if let videoVal = dict["76647426"] {
+                    // Key 76647426 holds [durationMs, ...] for standalone videos
+                    if let arr = videoVal as? [Any], let first = arr.first, (intValue(first) ?? 0) > 0 {
+                        hasVideoExtKey = true
+                    } else if !(videoVal is NSNull) {
+                        hasVideoExtKey = true
+                    }
+                }
+                for (_, v) in dict {
+                    inspect(v, depth: depth + 1)
+                }
+            } else if let arr = value as? [Any] {
+                for v in arr {
+                    inspect(v, depth: depth + 1)
+                }
+            } else if let str = value as? String {
+                if str.contains("video-downloads.googleusercontent.com") || str.hasPrefix("video/") {
+                    hasVideoStreamOrMime = true
+                }
+            }
+        }
+
+        // Skip index 0 (mediaID) and inspect metadata fields of THIS item only
+        for element in item.dropFirst() {
+            inspect(element, depth: 0)
+        }
+
+        // Motion Photos (Android Live Photos) are still photos with an embedded micro-video — never skip them!
+        if hasMotionPhotoKey {
+            return false
+        }
+        return hasVideoExtKey || hasVideoStreamOrMime
+    }
+
+    private static func isGooglePhotoMediaURL(_ url: String) -> Bool {
+        let lower = url.lowercased()
+        guard lower.hasPrefix("https://lh3.googleusercontent.com/") else { return false }
+        return lower.contains("/pw/") || lower.contains("/lr/")
+    }
+
+    private static func intValue(_ any: Any) -> Int? {
+        if let i = any as? Int { return i }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s) }
+        return nil
+    }
+
+    /// Balanced JSON `[...]` scanner that properly skips quoted strings and escapes.
+    private static func findMatchingJSONBracketEnd(in str: String, openIndex: String.Index) -> String.Index? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = openIndex
+
+        while i < str.endIndex {
+            let ch = str[i]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "[" {
+                    depth += 1
+                } else if ch == "]" {
+                    depth -= 1
+                    if depth == 0 {
+                        return str.index(after: i)
+                    }
+                }
+            }
+            i = str.index(after: i)
+        }
+        return nil
+    }
+
+    // MARK: - Emergency Regex Fallback
+
+    private static func parseHTMLRegexFallback(_ html: String, title: String?) -> AlbumFetchResult {
+        var seen = Set<String>()
+        var photos: [FetchedPhoto] = []
+
+        if let regex = tupleRegex {
+            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            let matches = regex.matches(in: html, options: [], range: nsRange)
+
+            for (idx, match) in matches.enumerated() {
+                guard match.numberOfRanges >= 4,
+                      let fullRange = Range(match.range, in: html),
+                      let urlRange = Range(match.range(at: 1), in: html),
+                      let wRange = Range(match.range(at: 2), in: html),
+                      let hRange = Range(match.range(at: 3), in: html) else {
+                    continue
+                }
+                let rawURL = unescapeGoogleString(String(html[urlRange]))
+                let cleanURL = PhotoItem.stripSizeSuffix(from: rawURL)
+                let width = Int(html[wRange]) ?? 0
+                let height = Int(html[hRange]) ?? 0
+                guard width >= 100, height >= 100 else { continue }
+
+                let nextStart: String.Index = {
+                    if idx + 1 < matches.count, let nextRange = Range(matches[idx + 1].range, in: html) {
+                        return nextRange.lowerBound
+                    }
+                    // Cap trailing scan tightly for the last item so it doesn't bleed into global footer metadata
+                    return html.index(fullRange.upperBound, offsetBy: 600, limitedBy: html.endIndex) ?? html.endIndex
+                }()
+                let cappedEnd = html.index(fullRange.upperBound, offsetBy: 1400, limitedBy: nextStart) ?? nextStart
+                let itemTail = html[fullRange.upperBound..<cappedEnd]
+                let isVideo = isVideoMetadataRegex(itemTail)
+
+                if seen.insert(cleanURL).inserted {
+                    photos.append(FetchedPhoto(baseURL: cleanURL, width: width, height: height, isVideo: isVideo))
+                } else if isVideo, let existingIdx = photos.firstIndex(where: { $0.baseURL == cleanURL }), !photos[existingIdx].isVideo {
+                    let existing = photos[existingIdx]
+                    photos[existingIdx] = FetchedPhoto(baseURL: existing.baseURL, width: existing.width, height: existing.height, isVideo: true)
+                }
+            }
+        }
+
+        if photos.isEmpty, let regex = looseRegex {
+            let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+            let matches = regex.matches(in: html, options: [], range: nsRange)
+            for (idx, match) in matches.enumerated() {
+                guard let range = Range(match.range, in: html) else { continue }
+                let cleanURL = unescapeGoogleString(String(html[range]))
+                let nextStart: String.Index = {
+                    if idx + 1 < matches.count, let nr = Range(matches[idx + 1].range, in: html) {
+                        return nr.lowerBound
+                    }
+                    return html.index(range.upperBound, offsetBy: 600, limitedBy: html.endIndex) ?? html.endIndex
+                }()
+                let cappedEnd = html.index(range.upperBound, offsetBy: 1400, limitedBy: nextStart) ?? nextStart
+                let isVideo = isVideoMetadataRegex(html[range.upperBound..<cappedEnd])
+
+                if seen.insert(cleanURL).inserted {
+                    photos.append(FetchedPhoto(baseURL: cleanURL, width: 1200, height: 1200, isVideo: isVideo))
+                }
+            }
+        }
+
+        return AlbumFetchResult(albumTitle: title, photos: photos, isPartialFallback: false)
+    }
+
+    private static func isVideoMetadataRegex(_ slice: Substring) -> Bool {
+        if slice.contains("\"139842850\"") { return false } // Motion photo
         if slice.contains("\"76647426\"") || slice.contains("'76647426'") || slice.contains("76647426:") {
             return true
         }
-        if slice.contains("video-downloads.googleusercontent.com") {
-            return true
-        }
-        if slice.contains("\"video/") {
+        if slice.contains("video-downloads.googleusercontent.com") || slice.contains("\"video/") {
             return true
         }
         return false
@@ -260,37 +648,108 @@ final class GooglePhotosFetcher: Sendable {
     }
 }
 
-/// Hidden WKWebView fallback using non-persistent storage (zero disk WebKit cache, cleaner RAM teardown).
+/// Hidden non-persistent WKWebView fallback with passive `batchexecute` hook + controlled auto-scroll
+/// so multi-page albums (>150-250 items) load completely without hardcoding private Google RPC IDs.
 @MainActor
-private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
+private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<AlbumFetchResult, Error>?
     private var pollTask: Task<Void, Never>?
+    private var interceptedBatchPhotos: [FetchedPhoto] = []
 
-    static func fetch(url: URL) async throws -> AlbumFetchResult {
+    static func fetch(
+        url: URL,
+        seedResult: AlbumFetchResult?,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws -> AlbumFetchResult {
         let loader = WebViewFallbackFetcher()
-        return try await loader.run(url: url)
+        return try await loader.run(url: url, seedResult: seedResult, onProgress: onProgress)
     }
 
-    private func run(url: URL) async throws -> AlbumFetchResult {
+    private func run(
+        url: URL,
+        seedResult: AlbumFetchResult?,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async throws -> AlbumFetchResult {
         try await withCheckedThrowingContinuation { cont in
             self.continuation = cont
             let config = WKWebViewConfiguration()
             config.websiteDataStore = .nonPersistent()
+
+            // Passively capture paginated batchexecute payloads triggered as the page scrolls
+            let hookJS = """
+            (() => {
+                if (window.__gphotoHooked) return;
+                window.__gphotoHooked = true;
+                const postBatch = (text) => {
+                    if (typeof text === 'string' && text.includes('lh3.googleusercontent.com/')) {
+                        try { window.webkit.messageHandlers.batchData.postMessage(text); } catch (_) {}
+                    }
+                };
+                const origOpen = XMLHttpRequest.prototype.open;
+                const origSend = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.open = function(method, url) {
+                    this.__gpUrl = String(url || '');
+                    return origOpen.apply(this, arguments);
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    if (this.__gpUrl && this.__gpUrl.includes('batchexecute')) {
+                        this.addEventListener('load', () => { postBatch(this.responseText); });
+                    }
+                    return origSend.apply(this, arguments);
+                };
+                const origFetch = window.fetch;
+                if (origFetch) {
+                    window.fetch = function(input, init) {
+                        const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                        const p = origFetch.apply(this, arguments);
+                        if (url.includes('batchexecute')) {
+                            p.then(r => r.clone().text().then(postBatch)).catch(() => {});
+                        }
+                        return p;
+                    };
+                }
+            })();
+            """
+            let script = WKUserScript(source: hookJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            config.userContentController.addUserScript(script)
+            config.userContentController.add(self, name: "batchData")
+
             let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 900), configuration: config)
             wv.navigationDelegate = self
             self.webView = wv
             wv.load(URLRequest(url: url))
 
             self.pollTask = Task { [weak self] in
-                await self?.pollUntilLoaded()
+                await self?.pollAndPaginate(seedResult: seedResult, onProgress: onProgress)
             }
         }
     }
 
-    private func pollUntilLoaded() async {
-        for attempt in 0..<22 {
-            try? await Task.sleep(nanoseconds: 800_000_000)
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "batchData", let text = message.body as? String else { return }
+        let batchPhotos = GooglePhotosFetcher.parseBatchExecutePayload(text)
+        if !batchPhotos.isEmpty {
+            interceptedBatchPhotos = GooglePhotosFetcher.mergePhotos(
+                primary: interceptedBatchPhotos,
+                additional: batchPhotos
+            )
+        }
+    }
+
+    private func pollAndPaginate(
+        seedResult: AlbumFetchResult?,
+        onProgress: (@Sendable (String) -> Void)?
+    ) async {
+        var accumulated: [FetchedPhoto] = seedResult?.photos ?? []
+        var detectedTitle: String? = seedResult?.albumTitle
+        var expectedTotal: Int? = seedResult?.expectedTotalCount
+        var gotStructuredHTML = (seedResult != nil)
+        var pageReady = false
+
+        // Phase 1: Wait for redirect & initial SPA hydration (up to ~14s)
+        for _ in 0..<18 {
+            try? await Task.sleep(nanoseconds: 750_000_000)
             guard !Task.isCancelled, let wv = self.webView else { return }
 
             let currentHost = wv.url?.host?.lowercased() ?? ""
@@ -298,75 +757,158 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
                 continue
             }
 
-            let js = """
-            (() => {
-                const title = document.querySelector('meta[property="og:title"]')?.content || document.title || '';
-                const html = document.documentElement.innerHTML || '';
-                const domItems = new Map();
-                document.querySelectorAll('a, div').forEach(el => {
-                    const label = (el.getAttribute('aria-label') || '').toLowerCase();
-                    const img = el.querySelector('img[src*="lh3.googleusercontent.com/"]');
-                    if (img && (img.src.includes('/pw/') || img.src.includes('/lr/'))) {
-                        const base = img.src.split('=')[0];
-                        const isVideo = label.includes('video') || /\\b\\d+:\\d{2}\\b/.test(el.innerText || '');
-                        domItems.set(base, Boolean(domItems.get(base) || isVideo));
+            if let snapshot = await evaluateDOMSnapshot(on: wv) {
+                if let t = snapshot.title { detectedTitle = detectedTitle ?? t }
+                if !snapshot.html.isEmpty {
+                    let parsed = GooglePhotosFetcher.parseHTML(snapshot.html)
+                    if !parsed.photos.isEmpty {
+                        gotStructuredHTML = true
+                        accumulated = GooglePhotosFetcher.mergePhotos(primary: accumulated, additional: parsed.photos)
+                        if let exp = parsed.expectedTotalCount { expectedTotal = exp }
+                        if let t = parsed.albumTitle { detectedTitle = t }
+                        pageReady = true
+                        if !parsed.hasMorePages && (expectedTotal == nil || accumulated.count >= expectedTotal!) {
+                            let finalMerged = mergeWithDOMHints(accumulated, domPhotos: snapshot.domPhotos)
+                            finish(with: AlbumFetchResult(
+                                albumTitle: detectedTitle,
+                                photos: finalMerged,
+                                expectedTotalCount: expectedTotal,
+                                hasMorePages: false,
+                                isPartialFallback: false
+                            ))
+                            return
+                        }
+                        break
                     }
-                });
-                document.querySelectorAll('img[src*="lh3.googleusercontent.com/"]').forEach(img => {
-                    if (img.src.includes('/pw/') || img.src.includes('/lr/')) {
-                        const base = img.src.split('=')[0];
-                        if (!domItems.has(base)) domItems.set(base, false);
-                    }
-                });
-                return {
-                    title,
-                    html,
-                    items: Array.from(domItems.entries()).map(([url, isVideo]) => ({ url, isVideo }))
-                };
-            })()
-            """
-
-            guard let raw = try? await wv.evaluateJavaScript(js),
-                  let dict = raw as? [String: Any] else {
-                continue
-            }
-
-            let html = dict["html"] as? String ?? ""
-            let domEntries = dict["items"] as? [[String: Any]] ?? []
-            let rawTitle = (dict["title"] as? String).flatMap { GooglePhotosFetcher.cleanAlbumTitle($0) }
-
-            let parsedFromHTML = GooglePhotosFetcher.parseHTML(html)
-
-            var domVideoSet = Set<String>()
-            var domPhotos: [FetchedPhoto] = []
-            for entry in domEntries {
-                guard let url = entry["url"] as? String else { continue }
-                let isVideo = entry["isVideo"] as? Bool ?? false
-                if isVideo { domVideoSet.insert(url) }
-                domPhotos.append(FetchedPhoto(baseURL: url, width: 1200, height: 1200, isVideo: isVideo))
-            }
-
-            if !parsedFromHTML.photos.isEmpty {
-                let merged = parsedFromHTML.photos.map { p in
-                    FetchedPhoto(
-                        baseURL: p.baseURL,
-                        width: p.width,
-                        height: p.height,
-                        isVideo: p.isVideo || domVideoSet.contains(p.baseURL)
-                    )
                 }
-                let finalTitle = parsedFromHTML.albumTitle ?? rawTitle
-                self.finish(with: AlbumFetchResult(albumTitle: finalTitle, photos: merged))
-                return
-            }
-
-            if !domPhotos.isEmpty && attempt >= 2 {
-                self.finish(with: AlbumFetchResult(albumTitle: rawTitle, photos: domPhotos))
-                return
+                if !snapshot.domPhotos.isEmpty {
+                    accumulated = GooglePhotosFetcher.mergePhotos(primary: accumulated, additional: snapshot.domPhotos)
+                    pageReady = true
+                    break
+                }
             }
         }
 
-        self.finishWithError(FetchError.noPhotosFound)
+        if !pageReady {
+            finishWithError(FetchError.noPhotosFound)
+            return
+        }
+
+        // Phase 2: Controlled auto-scroll to trigger Google Photos's own batchexecute pagination for large albums
+        var stagnantSteps = 0
+        for step in 1...22 {
+            guard !Task.isCancelled, let wv = self.webView else { return }
+
+            let countBefore = accumulated.count
+            onProgress?("Loading more (\(countBefore)\(expectedTotal.map { "/\($0)" } ?? "") items)...")
+
+            // Scroll both window and any scrollable Google Photos grid container
+            let scrollJS = """
+            (() => {
+                window.scrollBy(0, window.innerHeight * 2.5);
+                document.querySelectorAll('div, c-wiz').forEach(el => {
+                    if (el.scrollHeight > el.clientHeight + 200) {
+                        el.scrollTop = Math.min(el.scrollTop + Math.max(el.clientHeight * 2, 1600), el.scrollHeight);
+                    }
+                });
+            })()
+            """
+            _ = try? await wv.evaluateJavaScript(scrollJS)
+            try? await Task.sleep(nanoseconds: 900_000_000)
+
+            if !interceptedBatchPhotos.isEmpty {
+                gotStructuredHTML = true
+                accumulated = GooglePhotosFetcher.mergePhotos(primary: accumulated, additional: interceptedBatchPhotos)
+            }
+            if let snapshot = await evaluateDOMSnapshot(on: wv), !snapshot.domPhotos.isEmpty {
+                accumulated = mergeWithDOMHints(accumulated, domPhotos: snapshot.domPhotos)
+            }
+
+            if let exp = expectedTotal, accumulated.count >= exp {
+                break
+            }
+            if accumulated.count > countBefore {
+                stagnantSteps = 0
+            } else {
+                stagnantSteps += 1
+                if stagnantSteps >= 3 || (step >= 4 && expectedTotal == nil && interceptedBatchPhotos.isEmpty && !gotStructuredHTML) {
+                    break
+                }
+            }
+        }
+
+        if accumulated.isEmpty {
+            finishWithError(FetchError.noPhotosFound)
+            return
+        }
+
+        finish(with: AlbumFetchResult(
+            albumTitle: detectedTitle,
+            photos: accumulated,
+            expectedTotalCount: expectedTotal,
+            hasMorePages: false,
+            isPartialFallback: !gotStructuredHTML
+        ))
+    }
+
+    private func mergeWithDOMHints(_ base: [FetchedPhoto], domPhotos: [FetchedPhoto]) -> [FetchedPhoto] {
+        var domVideoURLs = Set<String>()
+        for d in domPhotos where d.isVideo {
+            domVideoURLs.insert(d.baseURL)
+        }
+        let updatedBase = base.map { p in
+            FetchedPhoto(
+                mediaID: p.mediaID,
+                baseURL: p.baseURL,
+                width: p.width,
+                height: p.height,
+                isVideo: p.isVideo || domVideoURLs.contains(p.baseURL)
+            )
+        }
+        return GooglePhotosFetcher.mergePhotos(primary: updatedBase, additional: domPhotos)
+    }
+
+    private func evaluateDOMSnapshot(on wv: WKWebView) async -> (title: String?, html: String, domPhotos: [FetchedPhoto])? {
+        let js = """
+        (() => {
+            const title = document.querySelector('meta[property="og:title"]')?.content || document.title || '';
+            const html = document.documentElement.innerHTML || '';
+            const domItems = new Map();
+            document.querySelectorAll('a, div').forEach(el => {
+                const label = (el.getAttribute('aria-label') || '').toLowerCase();
+                const img = el.querySelector('img[src*="lh3.googleusercontent.com/"]');
+                if (img && (img.src.includes('/pw/') || img.src.includes('/lr/'))) {
+                    const base = img.src.split('=')[0];
+                    const isVideo = label.includes('video') || /\\b\\d+:\\d{2}\\b/.test(el.innerText || '');
+                    domItems.set(base, Boolean(domItems.get(base) || isVideo));
+                }
+            });
+            document.querySelectorAll('img[src*="lh3.googleusercontent.com/"]').forEach(img => {
+                if (img.src.includes('/pw/') || img.src.includes('/lr/')) {
+                    const base = img.src.split('=')[0];
+                    if (!domItems.has(base)) domItems.set(base, false);
+                }
+            });
+            return {
+                title,
+                html,
+                items: Array.from(domItems.entries()).map(([url, isVideo]) => ({ url, isVideo }))
+            };
+        })()
+        """
+        guard let raw = try? await wv.evaluateJavaScript(js),
+              let dict = raw as? [String: Any] else {
+            return nil
+        }
+        let title = (dict["title"] as? String).flatMap { GooglePhotosFetcher.cleanAlbumTitle($0) }
+        let html = dict["html"] as? String ?? ""
+        let domEntries = dict["items"] as? [[String: Any]] ?? []
+        let domPhotos: [FetchedPhoto] = domEntries.compactMap { entry in
+            guard let url = entry["url"] as? String else { return nil }
+            let isVideo = entry["isVideo"] as? Bool ?? false
+            return FetchedPhoto(baseURL: url, width: 1200, height: 1200, isVideo: isVideo)
+        }
+        return (title, html, domPhotos)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -383,6 +925,7 @@ private final class WebViewFallbackFetcher: NSObject, WKNavigationDelegate {
     private func cleanupWebView() {
         pollTask?.cancel()
         pollTask = nil
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "batchData")
         webView?.navigationDelegate = nil
         webView?.stopLoading()
         webView?.loadHTMLString("", baseURL: nil)
@@ -423,13 +966,11 @@ final class MemoryImageLoader {
         self.session = URLSession(configuration: config)
     }
 
-    /// Frees preloaded bitmap cache entries when widget enters auto-pause (the currently displayed image stays retained in AppState).
     func trimForBackground() {
         cache.removeAllObjects()
     }
 
     func loadImage(for photo: PhotoItem, targetPixelSize: CGSize, cropToFill: Bool) async -> NSImage? {
-        // Quantize width & height into 60px buckets to stay crisp on 1x & 2x displays without cache churn
         let bw = max(240, min(((Int(targetPixelSize.width) + 59) / 60) * 60, 1920))
         let bh = max(240, min(((Int(targetPixelSize.height) + 59) / 60) * 60, 1920))
         let modeTag = cropToFill ? "c" : "f"

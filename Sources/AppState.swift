@@ -18,10 +18,12 @@ final class AppState: ObservableObject {
     @Published private(set) var currentIndex: Int = 0
     @Published private(set) var currentImage: NSImage?
     @Published private(set) var isSyncing: Bool = false
+    @Published private(set) var syncingAlbumStatus: [UUID: String] = [:]
     @Published private(set) var isLoadingImage: Bool = false
     @Published private(set) var isAutoPausedByVisibility: Bool = false
     @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published private(set) var isOnline: Bool = true
+    @Published var isDesktopActive: Bool = true
     @Published var isWidgetVisible: Bool = true
     @Published var launchAtLogin: Bool = false
 
@@ -37,8 +39,10 @@ final class AppState: ObservableObject {
     private var preloadTask: Task<Void, Never>?
     private var widgetPixelSize = CGSize(width: 480, height: 480)
     private(set) var currentBackingScale: CGFloat = 1.0
+    private var lastWidgetOrientationBucket: Int = 0 // -1 portrait, 0 square, 1 landscape
     private var lastPhotoChangeDate: Date = Date()
     private var lastAutoSyncDate: Date = Date()
+    private var lastAutoHealDate: Date = .distantPast
     private var consecutiveLoadFailures: Int = 0
     private var pendingRefreshWhenOnline: Bool = false
     private var playbackStateDirty: Bool = false
@@ -93,6 +97,38 @@ final class AppState: ObservableObject {
         playlist.count
     }
 
+    /// Total eligible photos across enabled albums BEFORE orientation filtering (for transparent UI feedback).
+    var totalSyncedPhotos: Int {
+        var seen = Set<String>()
+        var count = 0
+        for album in settings.albums where album.isEnabled {
+            for photo in (photosByAlbum[album.id] ?? []) {
+                if settings.skipVideos && photo.isVideo { continue }
+                if seen.insert(photo.stableKey).inserted {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    var isOrientationFiltered: Bool {
+        settings.orientationFilter != .all && totalPhotos > 0 && totalPhotos < totalSyncedPhotos
+    }
+
+    var orientationFilterActiveSummary: String {
+        switch settings.orientationFilter {
+        case .all: return ""
+        case .portraitOnly: return "portrait"
+        case .landscapeOnly: return "landscape"
+        case .matchWidget:
+            let bucket = orientationBucket(for: widgetPixelSize)
+            if bucket == -1 { return "portrait" }
+            if bucket == 1 { return "landscape" }
+            return "all"
+        }
+    }
+
     var isEffectivelyAutoPaused: Bool {
         (settings.autoPauseWhenHidden && isAutoPausedByVisibility) ||
         (settings.pauseInLowPowerMode && isLowPowerMode)
@@ -107,8 +143,44 @@ final class AppState: ObservableObject {
         let changedSignificantly = abs(newSize.width - widgetPixelSize.width) > 60 ||
             abs(newSize.height - widgetPixelSize.height) > 60
         widgetPixelSize = newSize
+
+        let newBucket = orientationBucket(for: newSize)
+        if newBucket != lastWidgetOrientationBucket {
+            lastWidgetOrientationBucket = newBucket
+            if settings.orientationFilter == .matchWidget && !photosByAlbum.isEmpty {
+                syncPlaylistPreservingProgress(forceReshuffle: false)
+                return
+            }
+        }
+
         if changedSignificantly && currentPhoto != nil && !isEffectivelyAutoPaused {
             loadCurrentImage()
+        }
+    }
+
+    private func orientationBucket(for size: CGSize) -> Int {
+        guard size.height > 0 else { return 0 }
+        let aspect = size.width / size.height
+        if aspect < 0.85 { return -1 } // Portrait
+        if aspect > 1.18 { return 1 }  // Landscape
+        return 0 // Square
+    }
+
+    private func matchesOrientationFilter(_ photo: PhotoItem) -> Bool {
+        guard photo.width > 0, photo.height > 0 else { return true }
+        let ratio = Double(photo.width) / Double(photo.height)
+        switch settings.orientationFilter {
+        case .all:
+            return true
+        case .portraitOnly:
+            return ratio <= 1.05
+        case .landscapeOnly:
+            return ratio >= 0.95
+        case .matchWidget:
+            let bucket = orientationBucket(for: widgetPixelSize)
+            if bucket == -1 { return ratio <= 1.05 } // Portrait widget
+            if bucket == 1 { return ratio >= 0.95 }  // Landscape widget
+            return true // Square widget accepts all
         }
     }
 
@@ -208,6 +280,7 @@ final class AppState: ObservableObject {
             photosByAlbum[id] = existing.map {
                 PhotoItem(
                     id: $0.id,
+                    mediaID: $0.mediaID,
                     baseURL: $0.baseURL,
                     albumId: $0.albumId,
                     albumName: resolved,
@@ -251,6 +324,7 @@ final class AppState: ObservableObject {
             photosByAlbum[id] = existing.map {
                 PhotoItem(
                     id: $0.id,
+                    mediaID: $0.mediaID,
                     baseURL: $0.baseURL,
                     albumId: $0.albumId,
                     albumName: resolved,
@@ -298,19 +372,28 @@ final class AppState: ObservableObject {
             return
         }
         if manageSyncFlag { isSyncing = true }
-        defer { if manageSyncFlag { isSyncing = false } }
+        syncingAlbumStatus[id] = "Syncing..."
+        defer {
+            syncingAlbumStatus.removeValue(forKey: id)
+            if manageSyncFlag { isSyncing = false }
+        }
 
         do {
-            let result = try await GooglePhotosFetcher.shared.fetchAlbum(urlString: album.url)
+            let result = try await GooglePhotosFetcher.shared.fetchAlbum(urlString: album.url) { [weak self] progressMsg in
+                Task { @MainActor [weak self] in
+                    self?.syncingAlbumStatus[id] = progressMsg
+                }
+            }
             guard let idx = settings.albums.firstIndex(where: { $0.id == id }) else { return }
             if settings.albums[idx].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let autoTitle = result.albumTitle {
                 settings.albums[idx].name = autoTitle
             }
             let displayName = settings.albums[idx].displayName
-            let items = result.photos.map {
+            var items = result.photos.map {
                 PhotoItem(
                     id: $0.baseURL,
+                    mediaID: $0.mediaID,
                     baseURL: $0.baseURL,
                     albumId: id,
                     albumName: displayName,
@@ -319,6 +402,31 @@ final class AppState: ObservableObject {
                     isVideo: $0.isVideo
                 )
             }
+
+            // Anti-downgrade protection: never wipe a larger cached album if a partial DOM fallback returned fewer items
+            if result.isPartialFallback, let existing = photosByAlbum[id], existing.count > items.count {
+                var merged: [PhotoItem] = []
+                var seenKeys = Set<String>()
+                for item in items {
+                    if seenKeys.insert(item.stableKey).inserted { merged.append(item) }
+                }
+                for old in existing {
+                    if seenKeys.insert(old.stableKey).inserted {
+                        merged.append(PhotoItem(
+                            id: old.id,
+                            mediaID: old.mediaID,
+                            baseURL: old.baseURL,
+                            albumId: id,
+                            albumName: displayName,
+                            width: old.width,
+                            height: old.height,
+                            isVideo: old.isVideo
+                        ))
+                    }
+                }
+                items = merged
+            }
+
             let videoCount = items.filter(\.isVideo).count
             let photoOnlyCount = items.count - videoCount
 
@@ -326,11 +434,11 @@ final class AppState: ObservableObject {
             PhotoIndexCache.save(photosByAlbum)
             settings.albums[idx].photoCount = photoOnlyCount
             settings.albums[idx].videoCount = videoCount
+            settings.albums[idx].expectedItemCount = result.expectedTotalCount
             settings.albums[idx].lastSynced = Date()
             settings.albums[idx].lastError = nil
             syncPlaylistPreservingProgress(forceReshuffle: false)
         } catch {
-            // Avoid scary red errors if network dropped mid-sync
             if !isOnline {
                 pendingRefreshWhenOnline = true
                 return
@@ -350,8 +458,7 @@ final class AppState: ObservableObject {
         let savedIndexFallback = playlist.isEmpty ? (restoredPlaybackState?.currentIndex ?? 0) : currentIndex
 
         var seen = Set<String>()
-        var sequential: [PhotoItem] = []
-        var byID: [String: PhotoItem] = [:]
+        var allCandidates: [PhotoItem] = []
 
         for album in settings.albums where album.isEnabled {
             for photo in (photosByAlbum[album.id] ?? []) {
@@ -359,10 +466,19 @@ final class AppState: ObservableObject {
                     continue
                 }
                 if seen.insert(photo.id).inserted {
-                    sequential.append(photo)
-                    byID[photo.id] = photo
+                    allCandidates.append(photo)
                 }
             }
+        }
+
+        // Apply orientation filter with smart fallback to all photos if no photos match
+        let filteredCandidates = allCandidates.filter { matchesOrientationFilter($0) }
+        let sequential = filteredCandidates.isEmpty ? allCandidates : filteredCandidates
+        var byID: [String: PhotoItem] = [:]
+        var byMediaID: [String: PhotoItem] = [:]
+        for item in sequential {
+            byID[item.id] = item
+            if let mid = item.mediaID { byMediaID[mid] = item }
         }
 
         if sequential.isEmpty {
@@ -400,14 +516,14 @@ final class AppState: ObservableObject {
                 // Diff-sync: retain still-existing photos in their exact shuffled order,
                 // then splice newly added photos randomly into the remaining unseen queue.
                 var kept: [PhotoItem] = []
-                var keptIDs = Set<String>()
+                var keptKeys = Set<String>()
                 for id in priorOrderIDs {
-                    if let item = byID[id], keptIDs.insert(id).inserted {
+                    if let item = byID[id] ?? byMediaID[id], keptKeys.insert(item.stableKey).inserted {
                         kept.append(item)
                     }
                 }
 
-                var newlyAdded = sequential.filter { !keptIDs.contains($0.id) }
+                var newlyAdded = sequential.filter { !keptKeys.contains($0.stableKey) }
                 if !newlyAdded.isEmpty {
                     newlyAdded.shuffle()
                     let anchorIdx: Int = {
@@ -450,6 +566,71 @@ final class AppState: ObservableObject {
     func reshuffleNow() {
         guard settings.isShuffled, playlist.count > 1 else { return }
         syncPlaylistPreservingProgress(forceReshuffle: true)
+    }
+
+    /// Jumps straight to the first photo of the specified album while keeping all other albums active.
+    func playAlbum(id: UUID) {
+        guard let albumIdx = settings.albums.firstIndex(where: { $0.id == id }) else { return }
+        if !settings.albums[albumIdx].isEnabled {
+            settings.albums[albumIdx].isEnabled = true
+        }
+
+        if photosByAlbum[id]?.isEmpty ?? true {
+            Task {
+                await refreshAlbum(id: id)
+                jumpToAlbumInCurrentPlaylist(id: id)
+            }
+            return
+        }
+
+        syncPlaylistPreservingProgress(forceReshuffle: false)
+        jumpToAlbumInCurrentPlaylist(id: id)
+    }
+
+    /// Focuses playback exclusively on one album (shortcut via album row context menu).
+    func playOnlyAlbum(id: UUID) {
+        for i in settings.albums.indices {
+            settings.albums[i].isEnabled = (settings.albums[i].id == id)
+        }
+        if photosByAlbum[id]?.isEmpty ?? true {
+            Task {
+                await refreshAlbum(id: id)
+                jumpToAlbumInCurrentPlaylist(id: id)
+            }
+        } else {
+            syncPlaylistPreservingProgress(forceReshuffle: false)
+            jumpToAlbumInCurrentPlaylist(id: id)
+        }
+    }
+
+    /// Re-enables every album in one click.
+    func enableAllAlbums() {
+        var needsFetch: [UUID] = []
+        for i in settings.albums.indices {
+            if !settings.albums[i].isEnabled {
+                settings.albums[i].isEnabled = true
+            }
+            if photosByAlbum[settings.albums[i].id]?.isEmpty ?? true {
+                needsFetch.append(settings.albums[i].id)
+            }
+        }
+        syncPlaylistPreservingProgress(forceReshuffle: false)
+        if !needsFetch.isEmpty {
+            Task {
+                for id in needsFetch {
+                    await refreshAlbum(id: id)
+                }
+            }
+        }
+    }
+
+    private func jumpToAlbumInCurrentPlaylist(id: UUID) {
+        guard let targetIdx = playlist.firstIndex(where: { $0.albumId == id }) else { return }
+        currentIndex = targetIdx
+        lastPhotoChangeDate = Date()
+        loadCurrentImage()
+        restartSlideshowTimer()
+        scheduleSavePlaybackState()
     }
 
     func nextPhoto() {
@@ -577,6 +758,49 @@ final class AppState: ObservableObject {
         settings.skipVideos.toggle()
     }
 
+    func copyCurrentPhotoToClipboard() {
+        guard let image = currentImage else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects([image])
+    }
+
+    func openCurrentAlbumInBrowser() {
+        guard let photo = currentPhoto,
+              let album = settings.albums.first(where: { $0.id == photo.albumId }),
+              let url = URL(string: album.url) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func saveCurrentPhotoToDisk() {
+        guard let photo = currentPhoto else { return }
+        let panel = NSSavePanel()
+        panel.title = "Save Photo"
+        let safeAlbum = photo.albumName
+            .components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted)
+            .joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.nameFieldStringValue = "\(safeAlbum.isEmpty ? "GPhotoWidget" : safeAlbum)-\(currentIndex + 1).jpg"
+        panel.canCreateDirectories = true
+
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let destURL = panel.url else { return }
+
+        // Download full high-res image (=s0) directly to chosen file
+        let cleanBase = PhotoItem.stripSizeSuffix(from: photo.baseURL)
+        guard let fullURL = URL(string: "\(cleanBase)=s0") else { return }
+
+        Task.detached(priority: .userInitiated) {
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            let session = URLSession(configuration: config)
+            if let (data, response) = try? await session.data(from: fullURL),
+               (response as? HTTPURLResponse)?.statusCode ?? 500 < 400 {
+                try? data.write(to: destURL, options: .atomic)
+            }
+        }
+    }
+
     func setLaunchAtLogin(_ enabled: Bool) {
         LoginItemHelper.setEnabled(enabled)
         launchAtLogin = LoginItemHelper.isEnabled()
@@ -598,11 +822,21 @@ final class AppState: ObservableObject {
 
         imageLoadTask = Task { [weak self] in
             guard let self else { return }
-            let image = await MemoryImageLoader.shared.loadImage(
+            var image = await MemoryImageLoader.shared.loadImage(
                 for: photo,
                 targetPixelSize: targetSize,
                 cropToFill: cropToFill
             )
+            // 1x fast retry (0.6s) before skipping in case of a brief Wi-Fi blip
+            if image == nil && !Task.isCancelled && self.isOnline {
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                guard !Task.isCancelled else { return }
+                image = await MemoryImageLoader.shared.loadImage(
+                    for: photo,
+                    targetPixelSize: targetSize,
+                    cropToFill: cropToFill
+                )
+            }
             guard !Task.isCancelled else { return }
             if let image {
                 self.consecutiveLoadFailures = 0
@@ -613,9 +847,22 @@ final class AppState: ObservableObject {
                 }
             } else {
                 self.isLoadingImage = false
+                self.consecutiveLoadFailures += 1
+
+                // Self-healing cache: if 3 consecutive photos fail while online (e.g., rotated Google URLs),
+                // automatically refresh albums once in the background (10-minute cooldown).
+                if self.isOnline && self.consecutiveLoadFailures >= 3 && !self.isSyncing {
+                    let sinceLastHeal = Date().timeIntervalSince(self.lastAutoHealDate)
+                    if sinceLastHeal >= 600 {
+                        self.lastAutoHealDate = Date()
+                        Task { [weak self] in
+                            await self?.refreshAllAlbums()
+                        }
+                    }
+                }
+
                 let maxSkips = min(5, self.playlist.count - 1)
-                if self.isOnline && self.playlist.count > 1 && self.consecutiveLoadFailures < maxSkips {
-                    self.consecutiveLoadFailures += 1
+                if self.isOnline && self.playlist.count > 1 && self.consecutiveLoadFailures <= maxSkips {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return }
                     self.nextPhoto()
@@ -646,7 +893,8 @@ final class AppState: ObservableObject {
     private func handleSettingsChanged(oldValue: AppSettings, newValue: AppSettings) {
         if oldValue.isShuffled != newValue.isShuffled {
             syncPlaylistPreservingProgress(forceReshuffle: newValue.isShuffled)
-        } else if oldValue.skipVideos != newValue.skipVideos {
+        } else if oldValue.skipVideos != newValue.skipVideos ||
+            oldValue.orientationFilter != newValue.orientationFilter {
             syncPlaylistPreservingProgress(forceReshuffle: false)
         }
         if oldValue.displayMode != newValue.displayMode && currentPhoto != nil {

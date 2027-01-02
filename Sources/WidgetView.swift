@@ -8,11 +8,21 @@ struct WidgetView: View {
     var body: some View {
         GeometryReader { geo in
             let radius = CGFloat(state.settings.cornerRadius)
+            let isMonochrome = !state.isDesktopActive && !isHovered && state.settings.dimStyle == .monochrome
+
             ZStack {
+                if isMonochrome {
+                    VisualEffectBlur(material: .underWindowBackground, blendingMode: .behindWindow)
+                }
+
                 if let image = state.currentImage, let photo = state.currentPhoto {
                     photoContent(image: image, photo: photo, size: geo.size)
                         .id(photo.id)
                         .transition(.opacity)
+                        .saturation(isMonochrome ? 0.0 : 1.0)
+                        .contrast(isMonochrome ? 0.94 : 1.0)
+                        .opacity(isMonochrome ? 0.88 : 1.0)
+                        .animation(.easeInOut(duration: 0.28), value: isMonochrome)
                 } else if state.isSyncing || state.isLoadingImage {
                     loadingStateView
                 } else {
@@ -23,25 +33,34 @@ struct WidgetView: View {
                 if isHovered && state.currentPhoto != nil {
                     hoverControlsOverlay
                         .transition(.opacity.animation(.easeInOut(duration: 0.18)))
-                } else if state.settings.showAlbumLabel, let photo = state.currentPhoto, state.currentImage != nil {
+                } else if state.settings.albumBadgeMode == .always, let photo = state.currentPhoto, state.currentImage != nil {
                     passiveAlbumBadge(photo: photo)
+                        .opacity(isMonochrome ? 0.72 : 1.0)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.32),
-                                Color.white.opacity(0.08)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1
-                    )
+                ZStack {
+                    // Subtle outer dark hairline for crisp separation on light wallpapers
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.22), lineWidth: 0.5)
+                    // Liquid Glass inner specular rim highlight
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .inset(by: 0.5)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(isMonochrome ? 0.28 : 0.42),
+                                    Color.white.opacity(0.14),
+                                    Color.white.opacity(0.06)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
+                }
             )
             .animation(.easeInOut(duration: 0.65), value: state.currentPhoto?.id)
             .onHover { hovering in
@@ -68,6 +87,36 @@ struct WidgetView: View {
                 Button("Previous Photo") { state.previousPhoto() }
                 Button(state.settings.isPaused ? "Resume Slideshow" : "Pause Slideshow") {
                     state.togglePause()
+                }
+                if !state.settings.albums.isEmpty {
+                    Menu("Jump to Album") {
+                        ForEach(state.settings.albums) { album in
+                            Button {
+                                state.playAlbum(id: album.id)
+                            } label: {
+                                if state.currentPhoto?.albumId == album.id {
+                                    Label(album.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(album.displayName)
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Menu("Widget Size") {
+                    Button("Small (170×170)") { state.onResizePreset?(CGSize(width: 186, height: 186)) }
+                    Button("Medium (364×170)") { state.onResizePreset?(CGSize(width: 380, height: 186)) }
+                    Button("Large (364×364)") { state.onResizePreset?(CGSize(width: 380, height: 380)) }
+                    Divider()
+                    Button("Portrait (280×420)") { state.onResizePreset?(CGSize(width: 296, height: 436)) }
+                    Button("Wide (480×280)") { state.onResizePreset?(CGSize(width: 496, height: 296)) }
+                }
+                if state.currentImage != nil {
+                    Divider()
+                    Button("Copy Photo") { state.copyCurrentPhotoToClipboard() }
+                    Button("Save Full-Res Photo...") { state.saveCurrentPhotoToDisk() }
+                    Button("Open Album in Browser") { state.openCurrentAlbumInBrowser() }
                 }
                 Divider()
                 Toggle("Shuffle", isOn: Binding(
@@ -176,7 +225,7 @@ struct WidgetView: View {
             Spacer()
 
             HStack(spacing: 8) {
-                if let photo = state.currentPhoto {
+                if let photo = state.currentPhoto, state.settings.albumBadgeMode != .hidden {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(photo.albumName)
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
@@ -186,6 +235,10 @@ struct WidgetView: View {
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.8))
                     }
+                } else if state.currentPhoto != nil {
+                    Text("\(state.currentIndex + 1) / \(state.totalPhotos)")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.85))
                 }
 
                 Spacer()

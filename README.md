@@ -9,11 +9,11 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 
 ## Features
 
-- **Multiple Shared Albums:** Add as many `https://photos.app.goo.gl/...` shared album links as you want, toggle each album on/off, and edit names or links anytime.
-- **Cross-Album Shuffle:** Combine photos from all enabled albums into a unified slideshow with an optional **Shuffle** switch.
-- **Skip Videos (Photos Only):** Automatically detects videos inside shared albums so they can be skipped for a photo-only slideshow.
-- **Native macOS Desktop Widget Feel:** Borderless rounded frame pinned to the desktop layer (behind normal app windows), smooth crossfade transitions, free drag & resize (plus quick presets), and **Fill Frame** or **Original Aspect Ratio (Blur BG)** modes.
-- **Resume Playback & Diff-Sync:** Remembers your exact photo position and shuffled queue across restarts (in a ~30 KB JSON state file with SSD-friendly debounced saves) and splices newly added photos into the remaining unseen queue without resetting progress.
+- **Multiple Shared Albums & Full Pagination:** Add as many `https://photos.app.goo.gl/...` shared album links as you want, toggle each album on/off, edit names or links anytime, and sync full multi-page albums via structured JSON parsing + automatic pagination.
+- **Jump to Album & Cross-Album Shuffle:** Combine photos from all enabled albums with an optional **Shuffle** switch, jump straight to any album via the **Play (`▶`)** button or **Jump to Album** menu, or right-click an album row to play it exclusively.
+- **Skip Videos & Smart Orientation Filter:** Automatically detects standalone videos (without skipping Android Motion Photos) and optionally filters photos to match your widget's Portrait or Wide shape.
+- **Native macOS Desktop Widget Feel:** Borderless rounded frame with Liquid Glass specular rim, **Automatic (Monochrome)** vibrancy style when working in other apps, exact native macOS grid presets (**Small / Medium / Large** + **Portrait / Wide**) accessible from right-click, magnetic screen-edge snapping, clean **Hover Only** album badge, and **Copy / Save Full-Res Photo** actions.
+- **Resume Playback, Diff-Sync & Self-Healing Cache:** Remembers your exact photo position and shuffled queue across restarts (~30 KB JSON state), splices new photos into the unseen queue, protects against partial sync overwrites, and auto-heals expired URLs when online.
 - **Pure RAM Streaming (0 MB Photo Storage):** Requests photos matched to your widget's exact screen scale & aspect ratio (native `1×` or Retina `2×`), decodes off the main thread into a lean 3-photo in-memory cache (~10 MB decoded RAM cap), releases Settings views when closed, and starts up in <1 second.
 - **Smart Auto-Pause & Wi-Fi Aware:** Suspends timers and preloading completely when hidden, fullscreen, asleep, or in **Low Power Mode** (0 idle CPU wakeups & 0 KB traffic), and waits silently for Wi-Fi after boot/wake via `NWPathMonitor`.
 - **Auto-Sync & Launch at Login:** Periodically checks shared albums for new photos added from your phone (every 5 min – 1 hour, or manual) and supports launching automatically at login.
@@ -25,7 +25,7 @@ A lightweight, native macOS desktop widget app (built with Swift & SwiftUI) that
 
 ## Download
 
-Download `GPhotoWidget-v1.2.2-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
+Download `GPhotoWidget-v1.3.0-macOS-Universal.zip` from the [Releases](https://github.com/ArifinFn9/GPhotoWidget/releases) page, unzip it, and move **GPhotoWidget.app** into your **Applications** folder.
 
 > Because the app is locally ad-hoc signed, right-click `GPhotoWidget.app` → **Open** on first launch (or allow it in *System Settings → Privacy & Security*).
 

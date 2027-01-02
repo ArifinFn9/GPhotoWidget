@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var widgetWindow: WidgetWindow!
     private var settingsWindow: NSWindow?
     private var isScreenLockedOrAsleep = false
+    private var isSnappingFrame = false
     private var visibilityCheckTask: Task<Void, Never>?
 
     private let frameKey = "GPhotoWidget.WindowFrame.v1"
@@ -38,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         setupWidgetWindow()
         setupVisibilityObservers()
+        updateDesktopFocusState()
         setupMenuBar()
 
         // If no albums configured yet, also show Settings on first launch
@@ -90,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        window.minSize = NSSize(width: 170, height: 170)
+        window.minSize = NSSize(width: 186, height: 186)
         window.maxSize = NSSize(width: 1200, height: 1200)
         window.contentView = NSHostingView(rootView: WidgetView(state: state))
 
@@ -167,7 +169,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func windowDidMove(_ notification: Notification) {
         guard let win = notification.object as? NSWindow, win == widgetWindow else { return }
+        if !isSnappingFrame && !NSEvent.modifierFlags.contains(.option) {
+            let snapped = snapToScreenEdges(win.frame, on: win.screen ?? NSScreen.main)
+            if snapped.origin != win.frame.origin {
+                isSnappingFrame = true
+                win.setFrameOrigin(snapped.origin)
+                isSnappingFrame = false
+                saveFrame(snapped)
+                return
+            }
+        }
         saveFrame(win.frame)
+    }
+
+    /// Gently snaps the widget card to standard macOS 16pt desktop margins when dragged near screen edges.
+    private func snapToScreenEdges(_ frame: NSRect, on screen: NSScreen?) -> NSRect {
+        guard let visible = screen?.visibleFrame else { return frame }
+        // Card has 8pt transparent shadow padding inside the window, so window edge at +8pt = 16pt visible margin
+        let pad: CGFloat = 8
+        let threshold: CGFloat = 14
+        var origin = frame.origin
+
+        let leftTarget = visible.minX + pad
+        let rightTarget = visible.maxX - frame.width - pad
+        let bottomTarget = visible.minY + pad
+        let topTarget = visible.maxY - frame.height - pad
+
+        if abs(origin.x - leftTarget) <= threshold {
+            origin.x = leftTarget
+        } else if abs(origin.x - rightTarget) <= threshold {
+            origin.x = rightTarget
+        }
+
+        if abs(origin.y - topTarget) <= threshold {
+            origin.y = topTarget
+        } else if abs(origin.y - bottomTarget) <= threshold {
+            origin.y = bottomTarget
+        }
+
+        return NSRect(origin: origin, size: frame.size)
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -249,6 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         wsCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.updateDesktopFocusState()
                 self?.scheduleVisibilityRecheck()
             }
         }
@@ -265,6 +306,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self?.isScreenLockedOrAsleep = false
                 self?.recheckVisibility()
             }
+        }
+    }
+
+    private func updateDesktopFocusState() {
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let desktopFocused = (frontBundle == nil || frontBundle == "com.apple.finder" || frontBundle == Bundle.main.bundleIdentifier)
+        if state.isDesktopActive != desktopFocused {
+            state.isDesktopActive = desktopFocused
         }
     }
 
@@ -420,6 +469,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshItem.isEnabled = !state.isSyncing && !state.settings.albums.isEmpty
         menu.addItem(refreshItem)
 
+        if !state.settings.albums.isEmpty {
+            let jumpItem = NSMenuItem(title: "Jump to Album", action: nil, keyEquivalent: "")
+            let jumpMenu = NSMenu()
+            for album in state.settings.albums {
+                let item = NSMenuItem(title: album.displayName, action: #selector(menuJumpToAlbum(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = album.id
+                item.state = (state.currentPhoto?.albumId == album.id) ? .on : .off
+                jumpMenu.addItem(item)
+            }
+            jumpItem.submenu = jumpMenu
+            menu.addItem(jumpItem)
+        }
+
         menu.addItem(.separator())
 
         let shuffleItem = NSMenuItem(title: "Shuffle", action: #selector(menuToggleShuffle), keyEquivalent: "")
@@ -466,6 +529,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func menuPrev() { state.previousPhoto() }
     @objc private func menuTogglePause() { state.togglePause() }
     @objc private func menuRefresh() { Task { await state.refreshAllAlbums() } }
+    @objc private func menuJumpToAlbum(_ sender: NSMenuItem) {
+        if let albumID = sender.representedObject as? UUID {
+            state.playAlbum(id: albumID)
+        }
+    }
     @objc private func menuToggleShuffle() { state.toggleShuffle() }
     @objc private func menuReshuffle() { state.reshuffleNow() }
     @objc private func menuToggleSkipVideos() { state.toggleSkipVideos() }
@@ -498,7 +566,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 540, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 485),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false

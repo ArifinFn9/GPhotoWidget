@@ -20,20 +20,34 @@ struct SettingsView: View {
         ("5m", 300)
     ]
 
-    var body: some View {
-        TabView {
-            albumsTab
-                .tabItem {
-                    Label("Albums", systemImage: "photo.on.rectangle.angled")
-                }
+    private var appVersionLabel: String {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        return "v\(ver)"
+    }
 
-            appearanceTab
-                .tabItem {
-                    Label("Slideshow & Display", systemImage: "slider.horizontal.3")
-                }
+    var body: some View {
+        VStack(spacing: 6) {
+            TabView {
+                albumsTab
+                    .tabItem {
+                        Label("Albums", systemImage: "photo.on.rectangle.angled")
+                    }
+
+                appearanceTab
+                    .tabItem {
+                        Label("Slideshow & Display", systemImage: "slider.horizontal.3")
+                    }
+            }
+
+            Text(appVersionLabel)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
-        .padding(16)
-        .frame(width: 540, height: 470)
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 10)
+        .frame(width: 540, height: 485)
         .sheet(item: $editingAlbum) { album in
             EditAlbumSheet(album: album, state: state)
         }
@@ -83,8 +97,13 @@ struct SettingsView: View {
             Divider()
 
             HStack {
-                Text("Albums (\(state.settings.albums.count)) · \(state.totalPhotos) active photos")
-                    .font(.subheadline.weight(.medium))
+                if state.isOrientationFiltered {
+                    Text("Albums (\(state.settings.albums.count)) · \(state.totalSyncedPhotos) synced · \(state.totalPhotos) \(state.orientationFilterActiveSummary)")
+                        .font(.subheadline.weight(.medium))
+                } else {
+                    Text("Albums (\(state.settings.albums.count)) · \(state.totalPhotos) active photos")
+                        .font(.subheadline.weight(.medium))
+                }
                 Spacer()
                 Button {
                     Task { await state.refreshAllAlbums() }
@@ -124,7 +143,10 @@ struct SettingsView: View {
     }
 
     private func albumRow(_ album: AlbumItem) -> some View {
-        HStack(spacing: 10) {
+        let isCurrentlyPlaying = state.currentPhoto?.albumId == album.id
+        let syncStatus = state.syncingAlbumStatus[album.id]
+
+        return HStack(spacing: 10) {
             Toggle("", isOn: Binding(
                 get: { album.isEnabled },
                 set: { _ in state.toggleAlbum(id: album.id) }
@@ -133,11 +155,27 @@ struct SettingsView: View {
             .toggleStyle(.checkbox)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(album.displayName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(album.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    if isCurrentlyPlaying {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.accentColor)
+                            .help("Currently showing on widget")
+                    }
+                }
 
-                if let err = album.lastError {
+                if let syncStatus {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(syncStatus)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let err = album.lastError {
                     Text(err)
                         .font(.caption2)
                         .foregroundStyle(.red)
@@ -161,6 +199,16 @@ struct SettingsView: View {
             Spacer()
 
             Button {
+                state.playAlbum(id: album.id)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isCurrentlyPlaying ? Color.accentColor : Color.primary)
+            }
+            .buttonStyle(.borderless)
+            .help("Jump to this album")
+
+            Button {
                 editingAlbum = album
             } label: {
                 Image(systemName: "pencil")
@@ -174,6 +222,7 @@ struct SettingsView: View {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
+            .disabled(syncStatus != nil)
             .help("Refresh this album")
 
             Button {
@@ -196,6 +245,19 @@ struct SettingsView: View {
             .help("Remove album")
         }
         .padding(.vertical, 4)
+        .contextMenu {
+            Button("Jump to Album") { state.playAlbum(id: album.id) }
+            Button("Play Only This Album") { state.playOnlyAlbum(id: album.id) }
+            Button("Enable All Albums") { state.enableAllAlbums() }
+            Divider()
+            Button("Edit Name & Link...") { editingAlbum = album }
+            Button("Refresh This Album") { Task { await state.refreshAlbum(id: album.id) } }
+            Button("Open in Browser") {
+                if let url = URL(string: album.url) { NSWorkspace.shared.open(url) }
+            }
+            Divider()
+            Button("Remove Album", role: .destructive) { state.removeAlbum(id: album.id) }
+        }
     }
 
     private func addAlbumAction() {
@@ -279,22 +341,45 @@ struct SettingsView: View {
                     }
                 }
 
+                Picker("Orientation filter:", selection: $state.settings.orientationFilter) {
+                    ForEach(OrientationFilter.allCases) { filter in
+                        Text(filter.label).tag(filter)
+                    }
+                }
+
+                Picker("Widget style:", selection: $state.settings.dimStyle) {
+                    ForEach(DimStyle.allCases) { style in
+                        Text(style.label).tag(style)
+                    }
+                }
+
                 Picker("Window placement:", selection: $state.settings.windowPlacement) {
                     ForEach(WindowPlacement.allCases) { place in
                         Text(place.label).tag(place)
                     }
                 }
 
-                Toggle("Show album name badge", isOn: $state.settings.showAlbumLabel)
+                Picker("Album name badge:", selection: $state.settings.albumBadgeMode) {
+                    ForEach(AlbumBadgeMode.allCases) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+
                 Toggle("Lock widget position & size", isOn: $state.settings.isPositionLocked)
 
-                HStack {
-                    Text("Quick size presets:")
-                    Spacer()
-                    presetButton("Small", size: CGSize(width: 220, height: 220))
-                    presetButton("Medium", size: CGSize(width: 340, height: 340))
-                    presetButton("Wide", size: CGSize(width: 480, height: 280))
-                    presetButton("Portrait", size: CGSize(width: 280, height: 400))
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("macOS widget size presets:")
+                    HStack(spacing: 6) {
+                        // Visible card sizes match native macOS widget grid (+16pt for transparent shadow padding)
+                        presetButton("Small", size: CGSize(width: 186, height: 186))
+                        presetButton("Medium", size: CGSize(width: 380, height: 186))
+                        presetButton("Large", size: CGSize(width: 380, height: 380))
+                        presetButton("Portrait", size: CGSize(width: 296, height: 436))
+                        presetButton("Wide", size: CGSize(width: 496, height: 296))
+                    }
+                    Text("Tip: Dragging near screen edges snaps cleanly to macOS widget margins (hold Option to free-drag).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
             }
 
